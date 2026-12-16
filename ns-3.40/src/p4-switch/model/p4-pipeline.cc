@@ -20,6 +20,8 @@
  */
 #include "p4-pipeline.h"
 
+#include "register_access.h"
+
 #include "ns3/log.h"
 
 #include <bm/bm_runtime/bm_runtime.h>
@@ -189,6 +191,9 @@ P4Pipeline::process_ingress(Ptr<const Packet> ns3_packet, uint32_t ingress_port)
     int len = ns3_packet->GetSize();
     auto packet = get_bm_packet(ns3_packet, ingress_port);
 
+    // bmv2 does not initialize the per-packet registers that carry the clone request
+    RegisterAccess::clear_all(packet.get());
+
     BMELOG(packet_in, *packet);
 
     bm::PHV* phv = packet->get_phv();
@@ -228,15 +233,101 @@ P4Pipeline::process_ingress(Ptr<const Packet> ns3_packet, uint32_t ingress_port)
     ingress_mau->apply(packet.get());
     packet->reset_exit();
 
+    process_ingress_clone(packet.get(), packet_in_state, ingress_port, len);
+
     return packet;
 }
 
-// Handle Traffic Management, for now only implements unicast and mcast
+void
+P4Pipeline::add_mirror_session(uint16_t session_id, uint16_t egress_port)
+{
+    m_mirror_sessions[session_id] = egress_port;
+}
+
+bool
+P4Pipeline::is_ingress_clone(bm::Packet* packet)
+{
+    return packet->get_phv()->get_field("standard_metadata.instance_type").get_uint() ==
+           PKT_INSTANCE_TYPE_INGRESS_CLONE;
+}
+
+void
+P4Pipeline::process_ingress_clone(bm::Packet* packet,
+                                  const bm::Packet::buffer_state_t& packet_in_state,
+                                  uint32_t ingress_port,
+                                  int ingress_len)
+{
+    // The clone primitives set a "valid" bit next to the session id, see primitives.cc
+    uint16_t session_reg = RegisterAccess::get_clone_mirror_session_id(packet);
+    if (!(session_reg & RegisterAccess::MIRROR_SESSION_ID_VALID_MASK))
+    {
+        return;
+    }
+
+    uint16_t field_list_id = RegisterAccess::get_clone_field_list(packet);
+    RegisterAccess::set_clone_mirror_session_id(packet, 0);
+    RegisterAccess::set_clone_field_list(packet, 0);
+
+    uint16_t session_id = session_reg & RegisterAccess::MIRROR_SESSION_ID_MASK;
+    auto session_it = m_mirror_sessions.find(session_id);
+    if (session_it == m_mirror_sessions.end())
+    {
+        BMLOG_DEBUG_PKT(*packet, "Mirror session {} is not configured, not cloning", session_id);
+        return;
+    }
+
+    BMLOG_DEBUG_PKT(*packet,
+                    "Cloning packet at ingress to egress port {}",
+                    session_it->second);
+
+    // The copy carries the packet as it was received, so go back to the buffer state saved
+    // before parsing just for the time needed to copy it.
+    const bm::Packet::buffer_state_t packet_out_state = packet->save_buffer_state();
+    packet->restore_buffer_state(packet_in_state);
+    std::unique_ptr<bm::Packet> packet_copy = packet->clone_no_phv_ptr();
+    packet->restore_buffer_state(packet_out_state);
+
+    RegisterAccess::clear_all(packet_copy.get());
+
+    // Parsers can branch on the ingress port, so it is set before parsing again.
+    bm::PHV* phv = packet->get_phv();
+    bm::PHV* phv_copy = packet_copy->get_phv();
+    phv_copy->reset_metadata();
+    phv_copy->get_field("standard_metadata.ingress_port").set(ingress_port);
+    this->get_parser("parser")->parse(packet_copy.get());
+
+    // As in simple_switch, only the fields of the requested field list survive in the copy.
+    phv_copy->reset_metadata();
+    if (field_list_id != 0)
+    {
+        this->get_field_list(field_list_id)->copy_fields_between_phvs(phv_copy, phv);
+    }
+    phv_copy->get_field("standard_metadata.instance_type").set(PKT_INSTANCE_TYPE_INGRESS_CLONE);
+    phv_copy->get_field("standard_metadata.ingress_port").set(ingress_port);
+    phv_copy->get_field("standard_metadata.packet_length").set(ingress_len);
+    if (phv_copy->has_field("intrinsic_metadata.ingress_global_timestamp"))
+    {
+        phv_copy->get_field("intrinsic_metadata.ingress_global_timestamp")
+            .set(phv->get_field("intrinsic_metadata.ingress_global_timestamp"));
+    }
+
+    m_i2e_clone = std::move(packet_copy);
+    m_i2e_clone_port = session_it->second;
+}
+
+// Handle Traffic Management: ingress-to-egress clone, unicast and mcast
 void
 P4Pipeline::process_tm(
     std::list<std::tuple<uint16_t, uint16_t, std::unique_ptr<bm::Packet>>>* pkts_to_egress,
     std::unique_ptr<bm::Packet> packet)
 {
+    // The clone goes out even if the original packet is dropped below. It shares queue 0
+    // with data traffic.
+    if (m_i2e_clone)
+    {
+        pkts_to_egress->push_back(std::make_tuple(m_i2e_clone_port, 0, std::move(m_i2e_clone)));
+    }
+
     bm::PHV* phv = packet->get_phv();
     bm::Field& f_egress_spec_ig = phv->get_field("standard_metadata.egress_spec");
     uint16_t egress_spec_ig = f_egress_spec_ig.get_uint();

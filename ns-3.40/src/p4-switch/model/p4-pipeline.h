@@ -36,6 +36,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 
 namespace ns3
 {
@@ -94,6 +95,19 @@ class P4Pipeline : public bm::Switch
      */
     void deparse(std::unique_ptr<bm::Packet>& packet);
 
+    /**
+     * \brief Bind a mirror session to an egress port.
+     *
+     * The simple_switch Thrift service is not exposed by this pipeline, so sessions cannot be
+     * installed with mirroring_add from the CLI: they are configured from C++.
+     */
+    void add_mirror_session(uint16_t session_id, uint16_t egress_port);
+
+    /**
+     * \brief Whether the packet is an ingress-to-egress clone.
+     */
+    static bool is_ingress_clone(bm::Packet* packet);
+
   private:
     enum PktInstanceType
     {
@@ -119,6 +133,18 @@ class P4Pipeline : public bm::Switch
      */
     std::unique_ptr<bm::Packet> get_bm_packet(Ptr<const Packet> ns3_packet, uint32_t ingress_port);
 
+    /**
+     * \brief Create the ingress-to-egress clone requested by the ingress pipeline, if any.
+     *
+     * Mirrors what bmv2 simple_switch does in its ingress thread: the copy is the packet as it
+     * entered the switch, parsed again, carrying only the metadata of the requested field list.
+     * The copy is kept in m_i2e_clone until process_tm hands it to the egress.
+     */
+    void process_ingress_clone(bm::Packet* packet,
+                               const bm::Packet::buffer_state_t& packet_in_state,
+                               uint32_t ingress_port,
+                               int ingress_len);
+
   private:
     const uint32_t drop_port = DEFAULT_DROP_PORT;
 
@@ -126,6 +152,10 @@ class P4Pipeline : public bm::Switch
     static bm::packet_id_t packet_id;
     static uint8_t ns2bm_buf[MAX_PKT_SIZE];
     std::shared_ptr<bm::McSimplePreLAG> pre;
+
+    std::unordered_map<uint16_t, uint16_t> m_mirror_sessions; //!< session id -> egress port
+    std::unique_ptr<bm::Packet> m_i2e_clone; //!< clone waiting for process_tm
+    uint16_t m_i2e_clone_port{0};            //!< egress port of the waiting clone
 };
 
 } // namespace ns3
