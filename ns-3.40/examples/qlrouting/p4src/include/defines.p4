@@ -11,8 +11,17 @@ const bit<8> PROTO_UDP = 17;
 const bit<8> PROTO_SRV6 = 43;
 const bit<8> PROTO_IPV6 = 41;
 
-#define MAX_N_COL 1024
-#define NODES_NUM 5
+/* QLR messages are UDP datagrams sent to this port */
+const bit<16> QLR_UDP_PORT = 33333;
+
+/* QLR message types */
+const bit<8> QLR_TRIGGER = 0;   /* from the packet generator: asks for a probe */
+const bit<8> QLR_PROBE = 1;     /* residual cost sent on a trigger */
+const bit<8> QLR_FEEDBACK = 2;  /* residual cost sent back on a data packet */
+
+/* Q-table size: one column per port, one entry per destination identifier */
+#define N_COLS 8
+#define MAX_DST 256
 
 /* Struct to store L4 ports */
 struct l4_lookup_t {

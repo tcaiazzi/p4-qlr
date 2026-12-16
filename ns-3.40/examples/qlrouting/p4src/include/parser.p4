@@ -22,8 +22,6 @@ parser PktParser(packet_in packet,
 
     state parse_ipv4 {
         packet.extract(hdr.ipv4);
-        meta.qlearning_update = (bit<8>) hdr.ipv4.ecn[0:0];
-        meta.qlearning_probe = (bit<8>) hdr.ipv4.ecn[1:1];
         transition select(hdr.ipv4.protocol) {
             PROTO_TCP: parse_tcp;
             PROTO_UDP: parse_udp;
@@ -36,27 +34,21 @@ parser PktParser(packet_in packet,
         meta.l4_lookup = {hdr.tcp.src_port, hdr.tcp.dst_port};
         bit<7> tcp_hdr_bytes_left = 4 * (bit<7>) (hdr.tcp.data_offset - 5);
         packet.extract(hdr.tcp_options, (bit<32>) (8 * (bit<32>) tcp_hdr_bytes_left));
-        transition select(meta.qlearning_update) {
-            1: parse_qlr_update;
-            default: accept;
-        }
+        transition accept;
     }
 
     state parse_udp {
         packet.extract(hdr.udp);
         meta.l4_lookup = {hdr.udp.src_port, hdr.udp.dst_port};
-        transition select(meta.qlearning_update) {
-            1: parse_qlr_update;
+        transition select(hdr.udp.dst_port) {
+            QLR_UDP_PORT: parse_qlr;
             default: accept;
         }
     }
 
-    state parse_qlr_update {
-        packet.extract(hdr.qlr_updates.next); 
-        transition select(hdr.qlr_updates.last.has_next) {
-            1: parse_qlr_update;
-            default: accept;
-        }
+    state parse_qlr {
+        packet.extract(hdr.qlr);
+        transition accept;
     }
 }
 

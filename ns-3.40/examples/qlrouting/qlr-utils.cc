@@ -28,6 +28,10 @@ NS_LOG_COMPONENT_DEFINE("qlr-utils");
 std::map<uint32_t, uint64_t> queueBufferSlice;
 std::map<Ptr<Node>, uint32_t> hostToIndexMap;
 
+// Format of QLR messages, as defined in p4src/include/defines.p4
+static const uint16_t QLR_UDP_PORT = 33333;
+static const uint8_t QLR_TRIGGER = 0;
+
 void
 computeQueueBufferSlice(Ptr<P4SwitchNetDevice> p4Device)
 {
@@ -671,7 +675,6 @@ generateWorkloadFromFile(NodeContainer hosts,
 
     uint16_t qlrPort = 22222;
     uint16_t defaultPort = 20000;
-    uint16_t probe_port = 33333;
     AsciiTraceHelper ascii;
     for (uint16_t i = 0; i < hosts.GetN(); i++)
     {
@@ -694,8 +697,6 @@ generateWorkloadFromFile(NodeContainer hosts,
         }
         ApplicationContainer defaultHostReceiverApp = createSinkUdpApplication(defaultPort, host);
         defaultHostReceiverApp.Start(Seconds(0.0));
-        ApplicationContainer probeHostReceiverApp = createSinkUdpApplication(probe_port, host);
-        probeHostReceiverApp.Start(Seconds(0.0));
     }
 
     for (const auto& wl : workloads)
@@ -723,9 +724,10 @@ generateWorkloadFromFile(NodeContainer hosts,
         {
             for (uint32_t f = 0; f < wl.flowsNumber; f++)
             {
-                if (mode == "baseline" && wl.dstPort == probe_port)
+                if (wl.dstPort == QLR_UDP_PORT)
                 {
-                    NS_LOG_INFO("Skipping UDP flow to port " << probe_port << " in baseline mode");
+                    // Probes used to be workload flows: now they come from the triggers
+                    // installed by installProbeTriggers, and these rows are ignored.
                     continue;
                 }
                 startUdpFlow(receiverHost,
@@ -742,6 +744,143 @@ generateWorkloadFromFile(NodeContainer hosts,
         else
         {
             NS_LOG_ERROR("Unknown protocol " << wl.protocol << " in workload file.");
+        }
+    }
+}
+
+namespace
+{
+
+struct ProbeTrigger
+{
+    Ptr<Socket> socket; //!< UDP socket of the host, connected to the host of the neighbor
+    uint8_t dstId;      //!< destination the probe is about
+};
+
+// Triggers of each node, by node index
+std::map<uint32_t, std::vector<ProbeTrigger>> probeTriggers;
+
+void
+sendProbeTriggers(uint32_t node, Time period)
+{
+    for (const auto& trigger : probeTriggers[node])
+    {
+        // QLR header: type, destination, value (filled in by the switch)
+        const uint8_t payload[3] = {QLR_TRIGGER, trigger.dstId, 0};
+        trigger.socket->Send(Create<Packet>(payload, sizeof(payload)));
+    }
+
+    Simulator::Schedule(period, &sendProbeTriggers, node, period);
+}
+
+} // namespace
+
+void
+installProbeTriggers(NodeContainer hosts, std::string triggersFilePath, Time period)
+{
+    // Same instant at which probing used to start in the workload files
+    const Time start = Seconds(0.5);
+
+    std::ifstream file(triggersFilePath);
+    if (!file.is_open())
+    {
+        NS_FATAL_ERROR("Unable to open the triggers file: " << triggersFilePath);
+    }
+    if (!period.IsStrictlyPositive())
+    {
+        NS_FATAL_ERROR("The probe period must be positive");
+    }
+
+    uint32_t count = 0;
+    std::string line;
+    while (std::getline(file, line))
+    {
+        if (line.empty() || line.front() == '#')
+        {
+            continue;
+        }
+
+        std::stringstream ss(line);
+        std::string nodeStr;
+        std::string neighborStr;
+        std::string dstStr;
+        if (!std::getline(ss, nodeStr, ',') || !std::getline(ss, neighborStr, ',') ||
+            !std::getline(ss, dstStr, ','))
+        {
+            NS_FATAL_ERROR("Malformed line in " << triggersFilePath << ": " << line);
+        }
+        uint32_t node = std::stoul(nodeStr);
+        uint32_t neighbor = std::stoul(neighborStr);
+        uint32_t dstId = std::stoul(dstStr);
+        if (node >= hosts.GetN() || neighbor >= hosts.GetN() || dstId > 255)
+        {
+            NS_FATAL_ERROR("Value out of range in " << triggersFilePath << ": " << line);
+        }
+
+        Ipv4Address neighborAddress =
+            hosts.Get(neighbor)->GetObject<Ipv4>()->GetAddress(1, 0).GetAddress();
+
+        Ptr<Socket> socket = Socket::CreateSocket(hosts.Get(node), UdpSocketFactory::GetTypeId());
+        socket->Bind();
+        socket->Connect(InetSocketAddress(neighborAddress, QLR_UDP_PORT));
+
+        probeTriggers[node].push_back({socket, static_cast<uint8_t>(dstId)});
+        count++;
+    }
+
+    Ptr<UniformRandomVariable> phase = CreateObject<UniformRandomVariable>();
+    for (const auto& item : probeTriggers)
+    {
+        // Uniform in [0, period)
+        Time offset = NanoSeconds(static_cast<int64_t>(phase->GetValue(0, period.GetNanoSeconds())));
+        Simulator::Schedule(start + offset, &sendProbeTriggers, item.first, period);
+    }
+
+    NS_LOG_INFO("Installed " << count << " probe triggers on " << probeTriggers.size()
+                             << " nodes, period " << period.As(Time::MS));
+}
+
+void
+dumpQlrCounters(NodeContainer switches,
+                const std::map<Ptr<Node>, Ptr<P4SwitchNetDevice>>& p4SwitchMap,
+                std::string fileName)
+{
+    static const std::vector<std::string> counters = {"cnt_probe_tx",
+                                                      "cnt_probe_rx",
+                                                      "cnt_qlr_drop"};
+
+    std::ofstream out(fileName);
+    out << "# switch port counter packets" << std::endl;
+
+    for (uint32_t i = 0; i < switches.GetN(); i++)
+    {
+        auto it = p4SwitchMap.find(switches.Get(i));
+        if (it == p4SwitchMap.end() || it->second->m_p4_pipeline == nullptr)
+        {
+            // The pipeline is created by the first packet: a switch that saw none has none
+            continue;
+        }
+        Ptr<P4SwitchNetDevice> p4Device = it->second;
+
+        for (uint32_t port = 1; port <= p4Device->GetNPorts(); port++)
+        {
+            for (const auto& counter : counters)
+            {
+                bm::MatchTableAbstract::counter_value_t bytes = 0;
+                bm::MatchTableAbstract::counter_value_t packets = 0;
+                auto status = p4Device->m_p4_pipeline->read_counters(0,
+                                                                     "IngressPipe." + counter,
+                                                                     port - 1,
+                                                                     &bytes,
+                                                                     &packets);
+                if (status != bm::Counter::CounterErrorCode::SUCCESS)
+                {
+                    NS_FATAL_ERROR("Cannot read counter " << counter << " of "
+                                                          << p4Device->GetName());
+                }
+                out << p4Device->GetName() << " " << port << " " << counter << " " << packets
+                    << std::endl;
+            }
         }
     }
 }

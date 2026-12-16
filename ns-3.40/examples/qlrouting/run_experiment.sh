@@ -23,6 +23,16 @@ QLR_UPDATE_INTERVAL="${QLR_UPDATE_INTERVAL:-200ns}"
 P4_PROGRAM="${P4_PROGRAM:-examples/qlrouting/qlr_build/qlr.json}"
 QLR_MODE="${QLR_MODE:-global}"  # local or global
 HYSTERESIS="${HYSTERESIS:-1}"
+# How the Q-values are updated: "probe" uses the costs advertised by the
+# neighbors, "local" only the queue levels of the node. QLR_MODE=local is the
+# old name of UPDATE_MODE=local.
+if [ "$QLR_MODE" = "local" ]; then
+    UPDATE_MODE="${UPDATE_MODE:-local}"
+else
+    UPDATE_MODE="${UPDATE_MODE:-probe}"
+fi
+T_PROBE="${T_PROBE:-5120us}"      # period of the probes of each (neighbor, destination) pair
+ALPHA_SHIFT="${ALPHA_SHIFT:-0}"   # learning rate 2^-ALPHA_SHIFT
 
 # Commands live in a topology-named directory (defaults to "<N>_nodes" for
 # standalone/microbenchmark runs). The commands are both GENERATED here and
@@ -32,6 +42,7 @@ commands_reldir="resources/${RESOURCES_TAG}/commands"
 
 experiment_params="--host-bw=$HOST_BW --switch-bw=$SWITCH_BW --edges=$EDGES --hosts=$HOSTS --switches=$SWITCHES --workload-file=$WORKLOAD_FILE --end=$END  --cc=$CONGESTION_CONTROL --color-update-interval=$QLR_UPDATE_INTERVAL --mode=$MODE --p4-program=$P4_PROGRAM --hysteresis=$HYSTERESIS"
 experiment_params+=" --p4-command=examples/qlrouting/${commands_reldir}"
+experiment_params+=" --t-probe=$T_PROBE"
 
 if [ "$DUMP_TRAFFIC" = "1" ]; then
     experiment_params+=" --dump-traffic"
@@ -52,19 +63,12 @@ result_path=""
 result_path="$RESULTS_PATH/qlr_${QLR_ACTIVE}/${i}/"
 mkdir -p $result_path
 
-if [ "$QLR_MODE" = "local" ]; then
-    python3 generate_tables.py 5 1
-else
-    python3 generate_tables.py 5 0
-fi
-
-
 # Generate commands into the same topology-named dir that is passed to the
 # simulator (--p4-command above), so tables always match the running topology.
-echo "Generating P4 commands with command: python3 generate_p4_commands.py \"${commands_reldir}\" ${QLR_ACTIVE} --edges \"$EDGES\" --host-vector \"$HOSTS\" --dags \"$DAGS\""
-python3 generate_p4_commands.py "${commands_reldir}" ${QLR_ACTIVE} --edges $EDGES --host-vector $HOSTS --dags $DAGS
+echo "Generating P4 commands with command: python3 generate_p4_commands.py \"${commands_reldir}\" ${QLR_ACTIVE} --edges \"$EDGES\" --host-vector \"$HOSTS\" --dags \"$DAGS\" --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT"
+python3 generate_p4_commands.py "${commands_reldir}" ${QLR_ACTIVE} --edges $EDGES --host-vector $HOSTS --dags $DAGS --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT || exit 1
 
-cd p4src && p4c -o ../qlr_build ./qlr.p4 && cd ..
+(cd p4src && p4c -o ../qlr_build ./qlr.p4) || exit 1
 
 sleep 1
 

@@ -79,27 +79,6 @@ def parse_dags_edges(dags_str: str):
     return directed
 
 
-def dag_adjacency_for_probing(directed_edges):
-    undirected = set()
-    for u, v in directed_edges:
-        if u == v:
-            continue
-        undirected.add((min(u, v), max(u, v)))
-    return undirected
-
-
-def generate_probing(node_ids, dags_str, start, end, rate):
-    directed_edges = parse_dags_edges(dags_str)
-
-    lines = []
-    undirected = dag_adjacency_for_probing(directed_edges)
-    for a, b in sorted(undirected):
-        lines.append(emit_csv_line(a, b, start, end, 33333, "100Kbps", 64, 17, 0, 1))
-        lines.append(emit_csv_line(b, a, start, end, 33333, "100Kbps", 64, 17, 0, 1))
-
-    return lines
-
-
 def generate_flows(node_ids, sim_start, sim_end, seed, link_capacity_mbps, steady_total_mbps, bursty_avg_total_mbps, burst_duration_s, burst_gap_mean_s, max_burst_rate_mbps, packet_size, microflows_per_demand):
     n_nodes = len(node_ids)
     rng = random.Random(seed)
@@ -170,8 +149,6 @@ if __name__ == "__main__":
     node_ids = [0, 1, 2, 9, 10]
     dag_str = "0:1-0,2-0,10-1,9-2,7-10,8-9,6-7,5-8,3-6,4-5,4-6;1:0-1,10-1,2-0,7-10,9-10,6-7,8-7,8-9,3-6,4-6,5-8;2:0-2,9-2,1-0,8-9,10-9,5-8,7-8,7-10,4-5,6-7,3-4,3-6;3:4-3,6-3,5-4,7-6,8-5,8-7,10-7,9-8,9-10,1-10,2-9,0-1;4:3-4,5-4,6-4,8-5,7-6,9-8,10-7,2-9,1-10,0-1,0-2;5:4-5,8-5,3-4,6-4,7-8,9-8,10-7,10-9,2-9,1-10,0-2;6:3-6,4-6,7-6,5-4,8-7,10-7,9-8,9-10,1-10,2-9,0-1;7:6-7,8-7,10-7,3-6,4-6,5-8,9-8,9-10,1-10,2-9,0-1;8:5-8,7-8,9-8,4-5,6-7,10-7,10-9,2-9,3-4,3-6,1-10,0-2;9:2-9,8-9,10-9,0-2,5-8,7-8,7-10,1-10,4-5,6-7,3-4,3-6;10:1-10,7-10,9-10,0-1,6-7,8-7,8-9,2-9,3-6,4-6,5-8"
 
-    probes = generate_probing(node_ids=node_ids, dags_str=dag_str, start=0.5, end=sim_end, rate="100Kbps")
-
     delay_tcp = generate_delay_sensitive_flows(node_ids, k_flows=4, start=1.0, end=10.0, seed=1234, base_port=22222, rate_mbps=3.0, packet_size=512)
 
     steady, bursty = generate_flows(
@@ -190,8 +167,6 @@ if __name__ == "__main__":
     )
 
     with open("flows.csv", "w") as f:
-        for line in probes:
-            f.write(line + "\n")
         for line in delay_tcp:
             f.write(line + "\n")
         for line in steady:

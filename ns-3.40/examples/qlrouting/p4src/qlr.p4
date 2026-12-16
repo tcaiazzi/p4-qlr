@@ -7,66 +7,95 @@
 #include "include/parser.p4"
 #include "include/checksums.p4"
 
-#define MIN_VALUE(i, j)                                                                 \
-    min_value = row##i##_value[7:0];                                                    \
-    min_index = 0;                                                                      \
-    min8(min_value, row##i##_value[15:8], 1);                                           \
-    min8(min_value, row##i##_value[23:16], 2);                                          \
-    min8(min_value, row##i##_value[31:24], 3);                                          \
-    min8(min_value, row##i##_value[39:32], 4);                                          \
-    min8(min_value, row##i##_value[47:40], 5);                                          \
-    min8(min_value, row##i##_value[55:48], 6);                                          \
-    min8(min_value, row##i##_value[63:56], 7);                                          \
-    log_msg("row {} min: {} - min_index: {}", {(bit<8>) ##i##, min_value, min_index});  \
-    if (row_num != i) {                                                                 \
-        hdr.qlr_updates[j].setValid();                                                  \
-        hdr.qlr_updates[j].dst_id = i;                                                  \
-        hdr.qlr_updates[j].value = min_value;                                           \
-    } else {                                                                            \
-        hdr.qlr_updates[j].setValid();                                                  \
-        hdr.qlr_updates[j].dst_id = i;                                                  \
-        hdr.qlr_updates[j].value = 0;                                                   \
-        col_num = min_index;                                                            \
+/*
+ * The Q-table is stored by columns: register q_col_<j> holds, for every
+ * destination identifier, the Q-value of the neighbor reached through port
+ * j + 1. The code below is the same for any number of destinations: only the
+ * number of columns (N_COLS) is fixed, and each column is one macro call.
+ */
+#define Q_REGISTER(j) register<bit<8>>(MAX_DST) q_col_##j
+
+/* One step of the row minimum. Columns outside the DAG mask do not take part */
+#define Q_MIN(j)                                                          \
+    q_col_##j.read(q_value, (bit<32>) dst_id);                            \
+    if (col_mask[j:j] == 1 && (!min_found || q_value < min_value)) {      \
+        min_value = q_value;                                              \
+        min_index = j;                                                    \
+        min_found = true;                                                 \
+    }
+
+#define Q_READ(j)                                                         \
+    if (in_col == j) {                                                    \
+        q_col_##j.read(q_old, (bit<32>) hdr.qlr.dst);                     \
+    }
+
+#define Q_WRITE(j)                                                        \
+    if (in_col == j) {                                                    \
+        q_col_##j.write((bit<32>) hdr.qlr.dst, q_new);                    \
     }
 
 control IngressPipe(inout headers hdr,
                     inout metadata meta,
                     inout standard_metadata_t standard_metadata) {
-    register<bit<64>>(1) row1;
-    register<bit<64>>(1) row2;
-    register<bit<64>>(1) row3;
-    register<bit<64>>(1) row4;
-    register<bit<64>>(1) row5;
-    register<bit<8>>(8) ig_qdepths;
-    register<bit<8>>(1) node_id_reg;   // this switch's topology node id (for logs)
+    Q_REGISTER(0);
+    Q_REGISTER(1);
+    Q_REGISTER(2);
+    Q_REGISTER(3);
+    Q_REGISTER(4);
+    Q_REGISTER(5);
+    Q_REGISTER(6);
+    Q_REGISTER(7);
+
+    /* Congestion level of the egress queue of each port, written by the simulator */
+    register<bit<8>>(N_COLS) ig_qdepths;
+    /* This switch's topology node id (for logs) */
+    register<bit<8>>(1) node_id_reg;
+
+    /* QLR messages per port: probes sent and received, messages discarded */
+    counter(N_COLS, CounterType.packets) cnt_probe_tx;
+    counter(N_COLS, CounterType.packets) cnt_probe_rx;
+    counter(N_COLS, CounterType.packets) cnt_qlr_drop;
 
     action drop() {
         mark_to_drop(standard_metadata);
     }
-    
-    /* Convert the IP prefix to a row number */
-    bit<8> row_num = 0;    
-    action get_row_num(bit<8> num) {
-        row_num = num;
+
+    /* Run-time configuration, set as the default action of qlr_config */
+    bit<1> cfg_probe_en = 0;
+    bit<1> cfg_use_remote = 0;
+    bit<8> cfg_alpha_shift = 0;
+    action set_config(bit<1> probe_en, bit<1> use_remote, bit<8> alpha_shift) {
+        cfg_probe_en = probe_en;         /* answer triggers with probes */
+        cfg_use_remote = use_remote;     /* add the advertised cost to the local one */
+        cfg_alpha_shift = alpha_shift;   /* learning rate alpha = 2^-alpha_shift */
     }
 
-    /* Selects the outgoing port of this packet */
+    table qlr_config {
+        actions = {
+            set_config;
+        }
+        default_action = set_config(1, 1, 0);
+    }
+
+    /* Protected packets get a destination identifier, the others a static next hop */
+    bit<8> dst_id = 0;
+    action qlr_dst(bit<8> d) {
+        dst_id = d;
+    }
+
     action set_nhop(bit<9> port) {
         standard_metadata.egress_spec = port;
         hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
-        bit<8> nid;
-        node_id_reg.read(nid, 0);
-        log_msg("node {} set_nhop dst_row {} -> egress {}", {nid, row_num, port});
     }
-    
-    table select_row {
+
+    table classify {
         key = {
             hdr.ipv4.dst_addr: lpm;
             hdr.ipv4.protocol: exact;
-            // meta.l4_lookup.dst_port: ternary;
+            meta.l4_lookup.dst_port: ternary;
         }
         actions = {
-            get_row_num;
+            qlr_dst;
             set_nhop;
             drop;
         }
@@ -74,211 +103,212 @@ control IngressPipe(inout headers hdr,
         default_action = drop;
     }
 
-    bit<8> probe_type = 0;
-    action send_probe(bit<9> port, bit<8> num) {
+    /*
+     * Columns that the DAG of a destination admits at this switch. The switch
+     * the destination is attached to has no column to choose from: it delivers
+     * on the local port and its residual cost is 0.
+     */
+    bit<8> col_mask = 0;
+    bool dst_local = false;
+    bit<9> local_port = 0;
+    action set_mask(bit<8> mask) {
+        col_mask = mask;
+    }
+
+    action set_local(bit<9> port) {
+        dst_local = true;
+        local_port = port;
+    }
+
+    table dst_mask {
+        key = {
+            dst_id: exact;
+        }
+        actions = {
+            set_mask;
+            set_local;
+            NoAction;
+        }
+        size = MAX_DST;
+        default_action = NoAction;
+    }
+
+    /* Local cost of a port for a destination, given the congestion level of its queue */
+    bit<8> level = 0;
+    bit<8> weight = 0;
+    action set_weight(bit<8> w) {
+        weight = w;
+    }
+
+    table weights {
+        key = {
+            level: exact;
+            hdr.qlr.dst: exact;
+        }
+        actions = {
+            set_weight;
+        }
+        size = 1024;
+    }
+
+    /*
+     * Pairs (neighbor, destination) this switch advertises: the neighbor is
+     * addressed by the subnet of its host, and can reach the destination
+     * through this switch.
+     */
+    action send_probe(bit<9> port) {
         standard_metadata.egress_spec = port;
-        hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
-        row_num = num;
-        hdr.ipv4.ecn[1:1] = 0x1;
-        probe_type = 1;
     }
 
-    action process_probe() {
-        mark_to_drop(standard_metadata);
-        probe_type = 2;
-        bit<8> nid;
-        node_id_reg.read(nid, 0);
-        log_msg("node {} process_probe", {nid});   // DIAG: does this fire on cores?
-    }
-
-    table handle_update {
+    table probe_pairs {
         key = {
             hdr.ipv4.dst_addr: lpm;
-            hdr.ipv4.protocol: exact;
-            meta.l4_lookup.dst_port: exact;
-            meta.qlearning_probe: exact;
+            hdr.qlr.dst: exact;
         }
         actions = {
             send_probe;
-            process_probe;
         }
-        size = 256;
-    }
-
-    bit<8> col_num = 0;
-    table select_port_from_row_col {
-        key = {
-            row_num: exact;
-            col_num: exact;
-        }
-        actions = {
-            set_nhop;
-            drop;
-        }
-        size = 1024;
-        default_action = drop;
-    }
-
-    /* Get the ingress port qdepth and the port index */
-    bit<8> ig_qdepth = 0;
-    bit<32> ig_idx = 0;
-    action get_ig_qdepth_and_idx(bit<32> idx) {
-        ig_qdepths.read(ig_qdepth, idx);
-        ig_idx = idx + 1;
-        log_msg("Reading ig_qdepth idx: idx={} ig_idx={}", {idx, ig_idx});
-        log_msg("Reading ig_qdepth: ig_qdepth={}", {ig_qdepth});
-    }
-
-    table read_ig_qdepth {
-        key = {
-            standard_metadata.ingress_port: exact;
-        }
-        actions = {
-            get_ig_qdepth_and_idx;
-        }
-        size = 64;
-    }
-
-    bit<64> color_weights = 0;
-    action get_weights_string(bit<64> weight) {
-        color_weights = weight;
-        log_msg("Computed weight: ig_qdepth={} weight={}", {ig_qdepth, color_weights});
-    }
-
-    table compute_weights {
-        key = {
-            ig_qdepth: exact;
-        }
-        actions = {
-            get_weights_string;
-        }
-        size = 256;
-    }
-
-    /* Include the qmatrix_update actions and table */
-    bit<64> row1_value = 0;
-    bit<64> row2_value = 0;
-    bit<64> row3_value = 0;
-    bit<64> row4_value = 0;
-    bit<64> row5_value = 0;
-    #include "lut/qmatrix_update.p4"
-
-    /* Include the qlr_pkt_updates actions and table */
-    #include "lut/qlr_pkt_updates.p4"
-
-    /* Helper to compute the min value */
-    bit<8> min_value = 1;
-    bit<8> min_index = 0;
-    action min8(bit<8> a, bit<8> b, bit<8> index) {
-        if (b < a) {
-            min_value = b;
-            min_index = index;
-        } else {
-            min_value = a;
-        }
-
-        log_msg("min8: a={} b={} curr_index={} min_value={} min_index={}", {a, b, index, min_value, min_index});
+        size = 2048;
     }
 
     apply {
-        bit<8> do_qlr = 2;
-        /* Read ingress port qdepth and get the ingress port index */
-        read_ig_qdepth.apply();
-        compute_weights.apply();
+        bit<8> node_id;
+        node_id_reg.read(node_id, 0);
 
-        /* Handle QLR packet or probe */
-        if (!handle_update.apply().hit) {
-            switch (select_row.apply().action_run) {
-                get_row_num: {
-                    do_qlr = 1;
+        qlr_config.apply();
+
+        bool is_data = false;
+        bool is_trigger = false;
+        /* Column of the neighbor behind the ingress port */
+        bit<8> in_col = (bit<8>) (standard_metadata.ingress_port - 1);
+
+        if (hdr.qlr.isValid()) {
+            if (hdr.qlr.type == QLR_TRIGGER) {
+                if (cfg_probe_en == 1) {
+                    if (probe_pairs.apply().hit) {
+                        is_trigger = true;
+                        dst_id = hdr.qlr.dst;
+                    }
                 }
-                set_nhop: {
-                    do_qlr = 0;
+                if (!is_trigger) {
+                    cnt_qlr_drop.count((bit<32>) in_col);
+                    drop();
                 }
-            }
-        }
-        
-        if (probe_type == 2) {
-            if (!hdr.qlr_updates[0].isValid()) {
-                hdr.qlr_updates[0].dst_id = 0;
-                hdr.qlr_updates[0].value = 0;
-            }
-            if (!hdr.qlr_updates[1].isValid()) {
-                hdr.qlr_updates[1].dst_id = 0;
-                hdr.qlr_updates[1].value = 0;
-            }
-            if (!hdr.qlr_updates[2].isValid()) {
-                hdr.qlr_updates[2].dst_id = 0;
-                hdr.qlr_updates[2].value = 0;
-            }
-            if (!hdr.qlr_updates[3].isValid()) {
-                hdr.qlr_updates[3].dst_id = 0;
-                hdr.qlr_updates[3].value = 0;
-            }
-            if (!hdr.qlr_updates[4].isValid()) {
-                hdr.qlr_updates[4].dst_id = 0;
-                hdr.qlr_updates[4].value = 0;
-            }
-            /* Update rows using the pkt information */
-            bit<8> nidq;
-            node_id_reg.read(nidq, 0);
-            // DIAG: dump the arriving update slots (dst_id per slot; 0 = empty) + ingress idx
-            log_msg("node {} probe slots {} {} {} {} {} ig_idx {}",
-                    {nidq, hdr.qlr_updates[0].dst_id, hdr.qlr_updates[1].dst_id,
-                     hdr.qlr_updates[2].dst_id, hdr.qlr_updates[3].dst_id,
-                     hdr.qlr_updates[4].dst_id, ig_idx});
-            if (qmatrix_update.apply().hit) {           // DIAG: table hit vs miss on cores
-                log_msg("node {} qmatrix_update HIT ig_idx {}", {nidq, ig_idx});
             } else {
-                log_msg("node {} qmatrix_update MISS ig_idx {}", {nidq, ig_idx});
+                /*
+                 * The neighbor on column in_col advertises its residual cost:
+                 * the new sample for that column is the local cost of the
+                 * port plus the advertised cost.
+                 */
+                ig_qdepths.read(level, (bit<32>) in_col);
+                if (weights.apply().hit) {
+                    bit<8> sample = weight;
+                    if (cfg_use_remote == 1) {
+                        sample = weight |+| hdr.qlr.value;
+                    }
+
+                    bit<8> q_old = 0;
+                    Q_READ(0)
+                    Q_READ(1)
+                    Q_READ(2)
+                    Q_READ(3)
+                    Q_READ(4)
+                    Q_READ(5)
+                    Q_READ(6)
+                    Q_READ(7)
+
+                    /* Q <- Q + alpha * (sample - Q), moving by at least 1 when they differ */
+                    bit<8> q_new = sample;
+                    if (cfg_alpha_shift != 0) {
+                        bit<8> step = 0;
+                        if (sample > q_old) {
+                            step = (sample - q_old) >> cfg_alpha_shift;
+                            if (step == 0) {
+                                step = 1;
+                            }
+                            q_new = q_old + step;
+                        } else if (sample < q_old) {
+                            step = (q_old - sample) >> cfg_alpha_shift;
+                            if (step == 0) {
+                                step = 1;
+                            }
+                            q_new = q_old - step;
+                        }
+                    }
+
+                    Q_WRITE(0)
+                    Q_WRITE(1)
+                    Q_WRITE(2)
+                    Q_WRITE(3)
+                    Q_WRITE(4)
+                    Q_WRITE(5)
+                    Q_WRITE(6)
+                    Q_WRITE(7)
+
+                    cnt_probe_rx.count((bit<32>) in_col);
+                    log_msg("node {} update dst {} col {}: level {} weight {} value {} q {} -> {}",
+                            {node_id, hdr.qlr.dst, in_col, level, weight, hdr.qlr.value, q_old, q_new});
+                } else {
+                    cnt_qlr_drop.count((bit<32>) in_col);
+                }
+                /* QLR messages never travel more than one hop */
+                drop();
             }
-        }
-        if (do_qlr == 1 || probe_type == 1) {
-            row1.read(row1_value, 0);
-            row2.read(row2_value, 0);
-            row3.read(row3_value, 0);
-            row4.read(row4_value, 0);
-            row5.read(row5_value, 0);
-            MIN_VALUE(1, 0)
-            MIN_VALUE(2, 1)
-            MIN_VALUE(3, 2)
-            MIN_VALUE(4, 3)
-            MIN_VALUE(5, 4)
+        } else if (hdr.ipv4.isValid()) {
+            switch (classify.apply().action_run) {
+                qlr_dst: {
+                    is_data = true;
+                }
+            }
+        } else {
+            drop();
         }
 
-        if (do_qlr == 1) {
-            log_msg("selected destination: {} - selected col: {}", {row_num, col_num});
-            select_port_from_row_col.apply();
-            log_msg("selected port: {}", {standard_metadata.egress_spec});
+        if (is_data || is_trigger) {
+            /* Residual cost toward dst_id and the column that gives it */
+            bit<8> q_value = 0;
+            bit<8> min_value = 0;
+            bit<8> min_index = 0;
+            bool min_found = false;
 
-            hdr.ipv4.ecn = 0x0;
-            
-            hdr.qlr_updates[0].setInvalid();
-            hdr.qlr_updates[1].setInvalid();
-            hdr.qlr_updates[2].setInvalid();
-            hdr.qlr_updates[3].setInvalid();
-            hdr.qlr_updates[4].setInvalid();
-        } else if (do_qlr == 0) {
-            hdr.ipv4.ecn = 0x0;
-            
-            hdr.qlr_updates[0].setInvalid();
-            hdr.qlr_updates[1].setInvalid();
-            hdr.qlr_updates[2].setInvalid();
-            hdr.qlr_updates[3].setInvalid();
-            hdr.qlr_updates[4].setInvalid();
-        }
+            dst_mask.apply();
+            if (dst_local) {
+                min_found = true;
+            } else {
+                Q_MIN(0)
+                Q_MIN(1)
+                Q_MIN(2)
+                Q_MIN(3)
+                Q_MIN(4)
+                Q_MIN(5)
+                Q_MIN(6)
+                Q_MIN(7)
+            }
 
-        if (probe_type == 1) {
-            /* Activate update headers (table is populated from the DAGs) */
-            qlr_pkt_updates.apply();
-            // DIAG (sender): what THIS node emits on a forwarded probe.
-            bit<8> nids;
-            node_id_reg.read(nids, 0);
-            log_msg("node {} send_probe row_num {} egress {} slots {} {} {} {} {}",
-                    {nids, row_num, standard_metadata.egress_spec,
-                     hdr.qlr_updates[0].dst_id, hdr.qlr_updates[1].dst_id,
-                     hdr.qlr_updates[2].dst_id, hdr.qlr_updates[3].dst_id,
-                     hdr.qlr_updates[4].dst_id});
+            if (!min_found) {
+                /* No admitted column: this switch has no route for the destination */
+                if (is_trigger) {
+                    cnt_qlr_drop.count((bit<32>) in_col);
+                }
+                drop();
+            } else if (is_data) {
+                if (dst_local) {
+                    standard_metadata.egress_spec = local_port;
+                } else {
+                    standard_metadata.egress_spec = (bit<9>) min_index + 1;
+                }
+                hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
+                log_msg("node {} forward dst {} col {} cost {} -> egress {}",
+                        {node_id, dst_id, min_index, min_value, standard_metadata.egress_spec});
+            } else {
+                /* The trigger becomes the probe, toward the port set by probe_pairs */
+                hdr.qlr.type = QLR_PROBE;
+                hdr.qlr.value = min_value;
+                hdr.udp.checksum = 0;
+                cnt_probe_tx.count((bit<32>) (standard_metadata.egress_spec - 1));
+                log_msg("node {} probe dst {} cost {} -> egress {}",
+                        {node_id, dst_id, min_value, standard_metadata.egress_spec});
+            }
         }
     }
 }

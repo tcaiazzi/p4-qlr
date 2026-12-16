@@ -54,6 +54,8 @@ main(int argc, char* argv[])
     std::string p4program = "examples/qlrouting/qlr_build/qlr.json";
     std::string p4baseCommand = "";
     std::string mode = "qlr";
+    std::string triggersFile = "";
+    Time probePeriod = MicroSeconds(5120);
     bool hysteresisEnabled = true;
 
     float endTime;
@@ -80,6 +82,11 @@ main(int argc, char* argv[])
                  "The base path for commands to install in each P4 switch",
                  p4baseCommand);
     cmd.AddValue("mode", "Mode of operation: either qlr or baseline", mode);
+    cmd.AddValue("t-probe", "Period at which each switch is asked for its probes", probePeriod);
+    cmd.AddValue("triggers-file",
+                 "File with the (node, neighbor, destination) pairs to probe; by default "
+                 "triggers.csv in the commands directory",
+                 triggersFile);
     cmd.AddValue("hysteresis",
                  "Enable the P4 queue-depth color hysteresis band; disable to demonstrate route "
                  "flapping",
@@ -140,6 +147,7 @@ main(int argc, char* argv[])
     NS_LOG_INFO("p4program: " + p4program);
     NS_LOG_INFO("p4baseCommand: " + p4baseCommand);
     NS_LOG_INFO("mode: " + mode);
+    NS_LOG_INFO("probePeriod: " << probePeriod.As(Time::MS));
     NS_LOG_INFO("hysteresisEnabled: " + std::string(hysteresisEnabled ? "true" : "false"));
 
     NS_LOG_INFO("Configuring Congestion Control.");
@@ -212,6 +220,15 @@ main(int argc, char* argv[])
                              resultsPath,
                              mode);
 
+    if (mode == "qlr")
+    {
+        if (triggersFile.empty())
+        {
+            triggersFile = p4baseCommand + "/triggers.csv";
+        }
+        installProbeTriggers(hosts, triggersFile, probePeriod);
+    }
+
     FlowMonitorHelper flowHelper;
     Ptr<FlowMonitor> flowMon = flowHelper.Install(NodeContainer(switches, hosts));
 
@@ -277,6 +294,11 @@ main(int argc, char* argv[])
         std::cout << "No UDP flows detected." << std::endl;
 
     flowMon->SerializeToXmlFile(getPath(resultsPath, "flow_monitor.xml"), true, true);
+
+    if (mode == "qlr")
+    {
+        dumpQlrCounters(switches, p4SwitchMap, getPath(resultsPath, "qlr_counters.txt"));
+    }
 
     ctrl->Stop();
     Simulator::Destroy();

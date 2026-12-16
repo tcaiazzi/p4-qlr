@@ -3,8 +3,6 @@
 
 #include "defines.p4"
 
-#define MAX_SEGMENTS 10
-
 header ethernet_h {
     mac_addr_t dst_addr;
     mac_addr_t src_addr;
@@ -52,16 +50,15 @@ header udp_h {
     bit<16> checksum;
 }
 
-header qlr_update_h {
-    bit<8> dst_id;
+/* A QLR message carries one residual cost: the one of its sender toward dst */
+header qlr_h {
+    bit<8> type;
+    bit<8> dst;
     bit<8> value;
-    bit<8> has_next; 
 }
 
 struct metadata {
     l4_lookup_t l4_lookup;
-    bit<8> qlearning_update;
-    bit<8> qlearning_probe;
 }
 
 struct headers {
@@ -70,7 +67,7 @@ struct headers {
     tcp_h tcp;
     tcp_options_h tcp_options;
     udp_h udp;
-    qlr_update_h[NODES_NUM] qlr_updates;
+    qlr_h qlr;
 }
 
 #endif

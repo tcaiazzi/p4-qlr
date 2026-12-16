@@ -75,6 +75,25 @@ void generateWorkloadFromFile(NodeContainer hosts,
                               std::string resultsPath,
                               std::string mode);
 
+/**
+ * Emulate the packet generator of the switches with the hosts attached to them.
+ *
+ * The triggers file lists the pairs (node, neighbor, destination id) for which a node
+ * advertises its residual cost. For each pair the host of the node sends, every period,
+ * a QLR trigger addressed to the host of the neighbor: the switch of the node turns it
+ * into a probe for that neighbor. All the triggers of a node leave together, with a
+ * random phase per node.
+ */
+void installProbeTriggers(NodeContainer hosts, std::string triggersFilePath, Time period);
+
+/**
+ * Write the QLR counters of every switch port to a file, one line per counter:
+ * switch, port, counter name, packets.
+ */
+void dumpQlrCounters(NodeContainer switches,
+                     const std::map<Ptr<Node>, Ptr<P4SwitchNetDevice>>& p4SwitchMap,
+                     std::string fileName);
+
 Ptr<P4SwitchNetDevice> configureP4Switch(Ptr<Node> switchNode,
                                          std::string commandsPath,
                                          P4SwitchHelper switchHelper,

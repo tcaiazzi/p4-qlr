@@ -197,13 +197,12 @@ P4SwitchNetDevice::ReceiveFromDevice(Ptr<NetDevice> incomingPort,
     m_mmu->RemoveFromIngressAdmission(port_idx, 0, pkt_size);
 
     // The TM decides what to do with the processed packet
-    std::list<std::tuple<uint16_t, uint16_t, std::unique_ptr<bm::Packet>>>* pkts =
-        new std::list<std::tuple<uint16_t, uint16_t, std::unique_ptr<bm::Packet>>>();
+    std::list<std::tuple<uint16_t, uint16_t, std::unique_ptr<bm::Packet>>> pkts;
 
-    m_p4_pipeline->process_tm(pkts, std::move(pkt));
+    m_p4_pipeline->process_tm(&pkts, std::move(pkt));
 
     // Enqueue each packet in a different egress queue, by also checking the egress admission
-    for (auto& item : *pkts)
+    for (auto& item : pkts)
     {
         uint16_t outport_n = std::get<0>(item);
         uint16_t outport_idx = outport_n - 1; // outport_n starts from 1
@@ -247,8 +246,6 @@ P4SwitchNetDevice::ReceiveFromDevice(Ptr<NetDevice> incomingPort,
         {
             NS_LOG_INFO(node_name << " | packet dropped in egress pipeline");
         }
-
-        out_pkt.release();
     }
 }
 
@@ -279,6 +276,7 @@ P4SwitchNetDevice::DeparseAndEnqueue(uint32_t outport_n,
             tag_item.GetTag(*tag);
 
             deparsed_pkt->AddByteTag(*tag);
+            delete tag;
         }
 
         PacketTagIterator pit = input_pkt->GetPacketTagIterator();
@@ -292,6 +290,7 @@ P4SwitchNetDevice::DeparseAndEnqueue(uint32_t outport_n,
             tag_item.GetTag(*tag);
 
             deparsed_pkt->AddPacketTag(*tag);
+            delete tag;
         }
     }
 

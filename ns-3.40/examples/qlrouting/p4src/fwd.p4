@@ -35,7 +35,6 @@ control IngressPipe(inout headers hdr,
 
     apply {
         select_port.apply();
-        hdr.ipv4.ecn = 0x0;            
     }
 }
 

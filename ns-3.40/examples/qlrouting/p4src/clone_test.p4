@@ -45,6 +45,9 @@ header ipv4_h {
 struct metadata {
     @field_list(1)
     bit<8> clone_tag;
+    /* Never set: the forwarding table has the key only to accept the rules
+     * written for qlr.p4, which match any destination port here */
+    bit<16> l4_dst_port;
 }
 
 struct headers {
@@ -87,10 +90,11 @@ control IngressPipe(inout headers hdr,
         hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
     }
 
-    table select_row {
+    table classify {
         key = {
             hdr.ipv4.dst_addr: lpm;
             hdr.ipv4.protocol: exact;
+            meta.l4_dst_port: ternary;
         }
         actions = {
             set_nhop;
@@ -107,7 +111,7 @@ control IngressPipe(inout headers hdr,
             return;
         }
 
-        select_row.apply();
+        classify.apply();
 
         if (standard_metadata.ingress_port != HOST_PORT) {
             meta.clone_tag = CLONE_TAG;

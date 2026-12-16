@@ -351,7 +351,7 @@ P4Pipeline::process_tm(
         if (egress_spec_ig == drop_port || egress_spec_ig == 0)
         {
             BMLOG_DEBUG_PKT(*packet, "Dropping packet at ingress");
-            packet.release();
+            packet.reset();
         }
         else
         {
@@ -418,7 +418,7 @@ P4Pipeline::process_egress(std::unique_ptr<bm::Packet>& packet,
     if (egress_spec_eg == drop_port)
     {
         BMLOG_DEBUG_PKT(*packet, "Dropping packet at the end of egress");
-        packet.release();
+        packet.reset();
 
         return 1;
     }

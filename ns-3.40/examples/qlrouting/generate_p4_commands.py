@@ -1,169 +1,45 @@
+#!/usr/bin/env python3
+"""
+Generate the bmv2 CLI commands that configure qlr.p4 on every switch.
+
+For each switch it writes s<N>.txt in the destination directory. When QLR is
+active it also writes triggers.csv, the list of (node, neighbor, destination)
+pairs for which the packet generator must ask the node for a probe.
+
+Conventions shared with qlr.p4 and the simulator:
+  - port 1 of a switch is its host; the n-th neighbor (in edge-list order) is
+    on port n + 1, and its Q-value is in column n of the Q-table;
+  - the host of node k has subnet 10.0.<k+1>.0/24;
+  - protected destinations get identifiers 1..D in increasing node order.
+"""
+
 import argparse
-import ipaddress
-from math import floor
 import os
-import sys
-import struct
+from math import floor
 
 import networkx as nx
 
-qlr_port = 22222
-default_port = 20000
+PROTO_TCP = 6
+PROTO_UDP = 17
+PROTECTED_PORT = 22222
+HOST_PORT = 1
 
+N_COLS = 8          # columns of the Q-table in qlr.p4
+MAX_DST = 256       # entries of each Q-table column in qlr.p4
+MAX_Q = 255         # largest Q-value (8 bits)
+LEVELS = [1, 2, 3, 4]
+INITIAL_Q = 1
 
-colors = [1, 2, 3, 4]
-buffer_size = 64_000_000
-row_slice_size = 64_000_000 / 4
-max_congestion = 256
+# Priorities of the classify table (ternary match): lower wins
+PRIO_PORT = 1
+PRIO_ANY = 10
 
+# What each update mode sets in qlr_config: (probe_en, use_remote)
+UPDATE_MODES = {
+    "probe": (1, 1),   # periodic probes, local cost + advertised cost
+    "local": (1, 0),   # periodic probes, advertised cost ignored
+}
 
-def generate_node_commands_from_dag(node_dag: nx.DiGraph, net: dict, start: int, goal: int, dst_compact_row: dict) -> list[str]:
-    cmd = []
-    row_slices = [90] * 8
-    print("Generating commands for node:", start, "to goal:", goal)
-    # print(f"Node {start} neighbors:", net[start])
-
-    print("Initial Slices:", row_slices)
-    for e in node_dag.edges:
-        # print(f"Processing edge: {e}")
-        if start == e[0]:
-            iface_num = net[start][e[1]]
-            row_slices[iface_num] = 1
-
-    print("Updated Slices after neighbors:", row_slices)
-    # print("Row slices:", row_slices)
-    # Row key is the destination's COMPACT index (1..NODES_NUM), not goal+1:
-    # MIN_VALUE in qlr.p4 only sets col_num when row_num == i for i in 1..5
-    # (the 5 physical Q-matrix registers), so row_num must land in that range
-    # regardless of the destination's real topology node id.
-    for i, row_slice in enumerate(row_slices):
-        if qlr_active and row_slice < 6:
-            cmd.append(f"table_add select_port_from_row_col set_nhop {dst_compact_row[goal]} {i} => {i + 1}")
-
-    row_slices.reverse()
-    packed_bytes = struct.pack(">" + ("B" * len(row_slices)), *row_slices)
-    print("Packed bytes for goal", goal, ":", packed_bytes)
-
-    cmd.append(f"register_write row{dst_compact_row[goal]} 0 {int.from_bytes(packed_bytes, byteorder='big')}")
-
-    return cmd
-
-
-def generate_all_commands(network: dict, dags: dict, subnets):
-    # Compact 1..NODES_NUM row index per destination, independent of the real
-    # topology node id (see generate_node_commands_from_dag docstring above).
-    # Identical to node_id+1 when hosts are nodes 0..NODES_NUM-1 (abilene,
-    # abilene-dense), so output for those topologies is unchanged.
-    dst_compact_row = {node_id: i + 1 for i, node_id in enumerate(sorted(dags.keys()))}
-
-    node_to_network = {}
-    all_node_to_network = {}
-
-    for k in sorted(network, key=lambda x: int(x)):
-        subnet = next(subnets)
-        if k in dags:
-            node_to_network[k] = subnet
-        all_node_to_network[k] = subnet
-
-    for node_name in network:
-        commands = set()
-        # Record this switch's topology node id so P4 log_msg can identify it.
-        commands.add(f"register_write node_id_reg 0 {int(node_name)}")
-        for tgt in network:
-            if node_name == tgt:
-                continue
-            if tgt not in dags:
-                continue
-
-            tgt_commands = generate_node_commands_from_dag(dags[tgt], network, node_name, tgt, dst_compact_row)
-            commands.update(tgt_commands)
-
-        if qlr_active:
-            # Probes are 1-hop: this node sends a probe to EACH neighbor Y. On the
-            # probe to Y we advertise this node's Q for the destinations D that Y
-            # routes THROUGH this node -- i.e. (Y -> node_name) is an edge in D's
-            # DAG. The table is keyed on the probe's 1-hop destination (row_num =
-            # Y+1) and the egress toward Y, so EVERY neighbor probe (host AND core)
-            # matches -> the qlr_pkt_set action sets ecn[0]=1 -> the receiver's
-            # parser extracts the update headers and refreshes its Q-matrix.
-            #
-            # Previously this was keyed on the host destination, so probes toward
-            # core neighbors (row_num >= 6) never matched, the ecn flag stayed 0,
-            # the parser skipped the updates, and cores never learned any Q.
-            neighbor_to_dest_rows = {}
-            for dst, dag in dags.items():
-                for edge in dag.edges:
-                    if edge[1] == node_name:            # (neighbor -> node_name) in dag[dst]
-                        neighbor = edge[0]
-                        neighbor_to_dest_rows.setdefault(neighbor, set()).add(dst_compact_row[dst])
-
-            for neighbor, dest_rows in neighbor_to_dest_rows.items():
-                headers = "_".join(str(r) for r in sorted(dest_rows))
-                port = network[node_name][neighbor]
-                commands.add(
-                    f"table_add qlr_pkt_updates qlr_pkt_set_{headers} "
-                    f"{neighbor + 1} {port + 1} => "
-                )
-
-            for iface in network[node_name].values():
-                commands.add(f"table_add read_ig_qdepth get_ig_qdepth_and_idx {iface + 1} => {iface}")
-                commands.add(f"register_write ig_qdepth {iface} 1")
-
-        for (node, subnet) in filter(lambda x: x[0] != node_name, node_to_network.items()):
-            port_num =  network[node_name][nx.shortest_path(network_graph, source=node_name, target=node)[1]]
-            if qlr_active:
-                commands.add(f"table_add select_row get_row_num {subnet} 6 => {dst_compact_row[node]}")
-                # commands.add(f"table_add select_row get_row_num {subnet} 17 => {dst_compact_row[node]}")
-            else:
-                commands.add(f"table_add select_row set_nhop {subnet} 6 => {port_num + 1}")
-                # commands.add(f"table_add select_row set_nhop {subnet} 17 => {port_num + 1}")
-
-
-        commands.add(f"table_set_default select_row set_nhop 1")
-        for (node, subnet) in filter(lambda x: x[0] != node_name, all_node_to_network.items()):
-            port_num =  network[node_name][nx.shortest_path(network_graph, source=node_name, target=node)[1]]
-            if qlr_active and node in network[node_name]:
-                commands.add(f"table_add handle_update send_probe {subnet} 17 33333 0 => {port_num + 1} {node + 1}")
-                commands.add(f"table_add handle_update process_probe {all_node_to_network[node_name]} 17 33333 1 =>")
-            commands.add(f"table_add select_row set_nhop {subnet} 17 => {port_num + 1}")
-
-        if qlr_active:
-            color_weights = {}
-            for destination, dag in dags.items():
-                if int(node_name) == int(destination):
-                    continue
-                print(f"Generating weights for node {node_name} to destination {destination}")
-                longest_path_length = nx.dag_longest_path_length(dag)
-                node_congestion = floor(max_congestion/longest_path_length)
-                for i, color in enumerate(colors):
-                    if color not in color_weights:
-                        color_weights[color] = []
-                    if color == 1: 
-                        color_weights[color].append(1)
-                        continue
-                    color_weight = floor(((row_slice_size * color)*node_congestion)/buffer_size)
-                    print(f"Color {color} weight for node {node_name} to destination {destination}: {color_weight}")
-                    color_weights[color].append(color_weight)
-
-            for color, weights in color_weights.items():
-                weights_bit_string = [0]*8
-                print(int("".join(map(str, weights))))
-
-                for i, weight in enumerate(weights):
-                    weights_bit_string[i] = weight
-
-                print(f"Bit string for color {color} weights:", weights_bit_string)
-                weights_bit_string.reverse()
-
-                packed_bytes = struct.pack(">" + ("B" * len(weights_bit_string)), *weights_bit_string)
-                commands.add(f"table_add compute_weights get_weights_string {color} => {int.from_bytes(packed_bytes, byteorder='big')}")
-                # commands.add(f"table_add compute_weights get_weights_string {destination + 1} {color} => {weights[i]}")
-                    # 
-
-
-        commands_path = os.path.join(dst_path, f"s{node_name + 1}.txt")
-        with open(commands_path, "w") as f:
-            f.write("\n".join(sorted(list(commands))))
 
 def parse_edges_from_string(edges_str):
     """
@@ -171,35 +47,30 @@ def parse_edges_from_string(edges_str):
     Returns a list of tuples: [(0,1), (0,2), ...]
     """
     edges = []
-    edge_pairs = edges_str.split(';')
-    for pair in edge_pairs:
+    for pair in edges_str.split(';'):
         node1, node2 = pair.split(',')
         edges.append((int(node1), int(node2)))
     return edges
 
+
 def edges_to_network(edges):
     """
-    Convert edge list to network dictionary with port assignments
+    Convert the edge list to {node: {neighbor: column}}. The column of a
+    neighbor is also its port index: the neighbor is on port column + 1.
     """
     network = {}
-
-    # Build adjacency information
     for src, dst in edges:
-        if src not in network:
-            network[src] = {}
-        if dst not in network:
-            network[dst] = {}
+        network.setdefault(src, {})
+        network.setdefault(dst, {})
 
-    # Assign ports (incrementally for each node)
     for src, dst in edges:
-        # Assign port for src->dst
         if dst not in network[src]:
             network[src][dst] = len(network[src]) + 1
-        # Assign port for dst->src (bidirectional)
         if src not in network[dst]:
             network[dst][src] = len(network[dst]) + 1
 
     return network
+
 
 def parse_host_vector(host_vector_str):
     """
@@ -207,6 +78,168 @@ def parse_host_vector(host_vector_str):
     Returns a list of integers
     """
     return [int(x) for x in host_vector_str.split(',')]
+
+
+def parse_dags(dags_str, network, host_vector):
+    """
+    Parse the DAGs from string format "0:1-0,2-0,3-1;1:0-1,2-0,2-1;...".
+    Returns {destination: DiGraph} for the protected destinations only.
+    """
+    dags = {}
+    for entry in dags_str.split(';'):
+        dst_str, edges_str = entry.split(':')
+        dst = int(dst_str)
+        if host_vector[dst] == 0:
+            continue
+
+        dag = nx.DiGraph()
+        dag.add_nodes_from(network.keys())
+        if edges_str.strip():
+            for edge_entry in edges_str.split(','):
+                src, dest = edge_entry.split('-')
+                dag.add_edge(int(src), int(dest))
+        dags[dst] = dag
+
+    return dags
+
+
+def host_subnet(node):
+    return f"10.0.{node + 1}.0/24"
+
+
+def level_weight(level, hmax):
+    """
+    Local cost of a queue at the given congestion level, for a destination
+    whose DAG has paths of at most hmax hops. Even with every queue of the
+    longest path at the highest level, the path cost fits in a Q-value.
+    """
+    if level == 1:
+        return 1
+    return max(1, floor(level * floor(MAX_Q / hmax) / len(LEVELS)))
+
+
+def check_topology(network, dags):
+    for node, neighbors in network.items():
+        if neighbors and max(neighbors.values()) >= N_COLS:
+            raise ValueError(
+                f"Node {node} has {len(neighbors)} neighbors, at most {N_COLS - 1} are supported"
+            )
+    if len(dags) >= MAX_DST:
+        raise ValueError(f"{len(dags)} destinations, at most {MAX_DST - 1} are supported")
+    for dst, dag in dags.items():
+        if not nx.is_directed_acyclic_graph(dag):
+            raise ValueError(f"The graph of destination {dst} is not acyclic")
+        for src, nxt in dag.edges:
+            if nxt not in network[src]:
+                raise ValueError(f"DAG of destination {dst}: {src}-{nxt} is not a link")
+
+
+def classify_entry(action, subnet, proto, param, dst_port=None):
+    if dst_port is None:
+        return f"table_add classify {action} {subnet} {proto} 0&&&0 => {param} {PRIO_ANY}"
+    return f"table_add classify {action} {subnet} {proto} {dst_port}&&&0xFFFF => {param} {PRIO_PORT}"
+
+
+def generate_classify(node, network, graph, dst_ids, qlr_active):
+    """
+    Protected traffic (all TCP, and UDP to the protected port) toward a
+    protected destination gets the destination identifier; everything else
+    follows the shortest path.
+    """
+    cmds = []
+    for target in sorted(network):
+        subnet = host_subnet(target)
+        if target == node:
+            static_port = HOST_PORT
+        else:
+            next_hop = nx.shortest_path(graph, source=node, target=target)[1]
+            static_port = network[node][next_hop] + 1
+
+        if qlr_active and target in dst_ids:
+            cmds.append(classify_entry("qlr_dst", subnet, PROTO_TCP, dst_ids[target]))
+            cmds.append(classify_entry("qlr_dst", subnet, PROTO_UDP, dst_ids[target], PROTECTED_PORT))
+        else:
+            cmds.append(classify_entry("set_nhop", subnet, PROTO_TCP, static_port))
+        cmds.append(classify_entry("set_nhop", subnet, PROTO_UDP, static_port))
+
+    return cmds
+
+
+def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift):
+    """
+    QLR state of a switch. Returns the commands and the pairs
+    (neighbor, destination identifier) the switch must advertise.
+    """
+    probe_en, use_remote = UPDATE_MODES[update_mode]
+    cmds = [f"table_set_default qlr_config set_config {probe_en} {use_remote} {alpha_shift}"]
+    pairs = []
+
+    for column in sorted(network[node].values()):
+        cmds.append(f"register_write ig_qdepths {column} 1")
+
+    for dst in sorted(dags):
+        dag = dags[dst]
+        dst_id = dst_ids[dst]
+
+        # Neighbors that can reach the destination through this switch
+        for neighbor in sorted(dag.predecessors(node)):
+            port = network[node][neighbor] + 1
+            cmds.append(f"table_add probe_pairs send_probe {host_subnet(neighbor)} {dst_id} => {port}")
+            pairs.append((neighbor, dst_id))
+
+        if node == dst:
+            cmds.append(f"table_add dst_mask set_local {dst_id} => {HOST_PORT}")
+            continue
+
+        columns = sorted(network[node][nxt] for nxt in dag.successors(node))
+        if not columns:
+            print(f"WARNING: node {node} has no next hop toward destination {dst}")
+            continue
+
+        mask = sum(1 << column for column in columns)
+        cmds.append(f"table_add dst_mask set_mask {dst_id} => {mask}")
+        for column in columns:
+            cmds.append(f"register_write q_col_{column} {dst_id} {INITIAL_Q}")
+
+        hmax = nx.dag_longest_path_length(dag)
+        for level in LEVELS:
+            weight = level_weight(level, hmax)
+            assert hmax * weight <= MAX_Q
+            cmds.append(f"table_add weights set_weight {level} {dst_id} => {weight}")
+
+    return cmds, pairs
+
+
+def generate_all_commands(dst_path, network, dags, qlr_active, update_mode, alpha_shift):
+    graph = nx.Graph()
+    for node, neighbors in network.items():
+        graph.add_edges_from((node, neighbor) for neighbor in neighbors)
+
+    dst_ids = {dst: i + 1 for i, dst in enumerate(sorted(dags))}
+    triggers = []
+
+    for node in sorted(network):
+        cmds = [f"register_write node_id_reg 0 {node}"]
+        cmds += generate_classify(node, network, graph, dst_ids, qlr_active)
+        if qlr_active:
+            qlr_cmds, pairs = generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift)
+            cmds += qlr_cmds
+            triggers += [(node, neighbor, dst_id) for neighbor, dst_id in pairs]
+
+        with open(os.path.join(dst_path, f"s{node + 1}.txt"), "w") as f:
+            f.write("\n".join(cmds) + "\n")
+
+    triggers_path = os.path.join(dst_path, "triggers.csv")
+    if qlr_active:
+        with open(triggers_path, "w") as f:
+            f.write("# node,neighbor,dst_id\n")
+            for node, neighbor, dst_id in triggers:
+                f.write(f"{node},{neighbor},{dst_id}\n")
+    elif os.path.exists(triggers_path):
+        os.remove(triggers_path)
+
+    return dst_ids, triggers
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -237,50 +270,43 @@ if __name__ == "__main__":
         help='DAGs string (format: "0:1-0,2-0,3-1;1:0-1,2-0,2-1;...").'
     )
 
+    parser.add_argument(
+        '--update-mode',
+        choices=sorted(UPDATE_MODES),
+        default='probe',
+        help='How Q-values are updated: "probe" adds the cost advertised by '
+             'periodic probes to the local one, "local" uses the local cost only'
+    )
+
+    parser.add_argument(
+        '--alpha-shift',
+        type=int,
+        choices=range(0, 8),
+        default=0,
+        help='Learning rate as a shift: alpha = 2^-shift (default 0, alpha = 1)'
+    )
+
     args = parser.parse_args()
 
     dst_path = os.path.abspath(args.dst_path)
     qlr_active = bool(args.qlr_active)
-
     os.makedirs(dst_path, exist_ok=True)
 
-    print(f"Destination path: {dst_path}")
-    print(f"QLR active: {qlr_active}")
-    print(f"Edges: {args.edges}")
-    print(f"Host vector: {args.host_vector}")
-
-    # Parse topology from edges
     edges = parse_edges_from_string(args.edges)
     network = edges_to_network(edges)
     host_vector = parse_host_vector(args.host_vector)
+    dags = parse_dags(args.dags, network, host_vector)
+    check_topology(network, dags)
 
-    network_graph = nx.Graph()
-    network_graph.add_edges_from(edges)
+    dst_ids, triggers = generate_all_commands(
+        dst_path, network, dags, qlr_active, args.update_mode, args.alpha_shift
+    )
 
-    print("Parsed network graph edges:", network_graph.edges)
-    print("Parsed network graph nodes:", network_graph.nodes)
-
-    print(f"Parsed network: {network}")
-    print(f"Parsed host vector: {host_vector}")
-
-    dags = {k: nx.DiGraph() for k in network if host_vector[k] == 1}
-    dag_entries = args.dags.split(';')
-    for entry in dag_entries:
-        dst_str, edges_str = entry.split(':')
-        dst = int(dst_str)
-        if host_vector[dst] == 0:
-            continue
-
-        dags[dst].add_nodes_from(network.keys())
-
-        if edges_str.strip():
-            dag_edges = []
-            for edge_entry in edges_str.split(','):
-                src, dest = edge_entry.split('-')
-                dag_edges.append((int(src), int(dest)))
-            dags[dst].add_edges_from(dag_edges)
-
-    subnets = ipaddress.ip_network("10.0.0.0/16").subnets(prefixlen_diff=8)
-    next(subnets)
-
-    generate_all_commands(network, dags, subnets)
+    print(f"Destination path: {dst_path}")
+    print(f"QLR active: {qlr_active}")
+    if qlr_active:
+        print(f"Update mode: {args.update_mode}, alpha shift: {args.alpha_shift}")
+        print(f"Destination identifiers (node: id): {dst_ids}")
+        for dst, dag in sorted(dags.items()):
+            print(f"  destination {dst}: longest path {nx.dag_longest_path_length(dag)} hops")
+        print(f"Advertised (node, neighbor, destination) pairs: {len(triggers)}")
