@@ -59,6 +59,11 @@ header qlr_h {
 
 struct metadata {
     l4_lookup_t l4_lookup;
+    /* What a feedback must carry: the only metadata its clone keeps */
+    @field_list(FB_FIELD_LIST)
+    bit<8> fb_dst;
+    @field_list(FB_FIELD_LIST)
+    bit<8> fb_value;
 }
 
 struct headers {

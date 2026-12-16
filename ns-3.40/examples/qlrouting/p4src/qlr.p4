@@ -50,10 +50,22 @@ control IngressPipe(inout headers hdr,
     register<bit<8>>(N_COLS) ig_qdepths;
     /* This switch's topology node id (for logs) */
     register<bit<8>>(1) node_id_reg;
+    /*
+     * When the last feedback about a destination left from a port, in
+     * nanoseconds. Index: column of the port * MAX_DST + destination.
+     */
+    register<bit<48>>(N_COLS * MAX_DST) fb_last_ts;
 
-    /* QLR messages per port: probes sent and received, messages discarded */
+    /*
+     * QLR messages per port: probes and feedbacks sent and received,
+     * feedbacks not sent because the previous one is too recent, messages
+     * discarded.
+     */
     counter(N_COLS, CounterType.packets) cnt_probe_tx;
     counter(N_COLS, CounterType.packets) cnt_probe_rx;
+    counter(N_COLS, CounterType.packets) cnt_fb_tx;
+    counter(N_COLS, CounterType.packets) cnt_fb_rx;
+    counter(N_COLS, CounterType.packets) cnt_fb_suppressed;
     counter(N_COLS, CounterType.packets) cnt_qlr_drop;
 
     action drop() {
@@ -62,19 +74,27 @@ control IngressPipe(inout headers hdr,
 
     /* Run-time configuration, set as the default action of qlr_config */
     bit<1> cfg_probe_en = 0;
+    bit<1> cfg_fb_en = 0;
     bit<1> cfg_use_remote = 0;
     bit<8> cfg_alpha_shift = 0;
-    action set_config(bit<1> probe_en, bit<1> use_remote, bit<8> alpha_shift) {
+    bit<48> cfg_t_fb = 0;
+    action set_config(bit<1> probe_en,
+                      bit<1> fb_en,
+                      bit<1> use_remote,
+                      bit<8> alpha_shift,
+                      bit<48> t_fb) {
         cfg_probe_en = probe_en;         /* answer triggers with probes */
+        cfg_fb_en = fb_en;               /* send feedbacks on protected packets */
         cfg_use_remote = use_remote;     /* add the advertised cost to the local one */
         cfg_alpha_shift = alpha_shift;   /* learning rate alpha = 2^-alpha_shift */
+        cfg_t_fb = t_fb;                 /* minimum time between two feedbacks, in ns */
     }
 
     table qlr_config {
         actions = {
             set_config;
         }
-        default_action = set_config(1, 1, 0);
+        default_action = set_config(1, 0, 1, 0, 0);
     }
 
     /* Protected packets get a destination identifier, the others a static next hop */
@@ -171,6 +191,25 @@ control IngressPipe(inout headers hdr,
         size = 2048;
     }
 
+    /*
+     * Ports that face another switch: a protected packet received there is
+     * answered with a feedback, cloned through the mirror session of the port.
+     */
+    bit<32> fb_session = 0;
+    action enable_fb(bit<32> session) {
+        fb_session = session;
+    }
+
+    table fb_enable {
+        key = {
+            standard_metadata.ingress_port: exact;
+        }
+        actions = {
+            enable_fb;
+        }
+        size = N_COLS;
+    }
+
     apply {
         bit<8> node_id;
         node_id_reg.read(node_id, 0);
@@ -245,7 +284,11 @@ control IngressPipe(inout headers hdr,
                     Q_WRITE(6)
                     Q_WRITE(7)
 
-                    cnt_probe_rx.count((bit<32>) in_col);
+                    if (hdr.qlr.type == QLR_FEEDBACK) {
+                        cnt_fb_rx.count((bit<32>) in_col);
+                    } else {
+                        cnt_probe_rx.count((bit<32>) in_col);
+                    }
                     log_msg("node {} update dst {} col {}: level {} weight {} value {} q {} -> {}",
                             {node_id, hdr.qlr.dst, in_col, level, weight, hdr.qlr.value, q_old, q_new});
                 } else {
@@ -300,6 +343,30 @@ control IngressPipe(inout headers hdr,
                 hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
                 log_msg("node {} forward dst {} col {} cost {} -> egress {}",
                         {node_id, dst_id, min_index, min_value, standard_metadata.egress_spec});
+
+                /*
+                 * Tell the upstream switch the residual cost from here, at
+                 * most once every t_fb per destination.
+                 */
+                if (cfg_fb_en == 1) {
+                    if (fb_enable.apply().hit) {
+                        bit<32> ts_index = (bit<32>) in_col * MAX_DST + (bit<32>) dst_id;
+                        bit<48> now = standard_metadata.ingress_global_timestamp;
+                        bit<48> last;
+                        fb_last_ts.read(last, ts_index);
+                        if (now - last >= cfg_t_fb) {
+                            fb_last_ts.write(ts_index, now);
+                            meta.fb_dst = dst_id;
+                            meta.fb_value = min_value;
+                            clone_preserving_field_list(CloneType.I2E, fb_session, FB_FIELD_LIST);
+                            cnt_fb_tx.count((bit<32>) in_col);
+                            log_msg("node {} feedback dst {} cost {} -> egress {}",
+                                    {node_id, dst_id, min_value, standard_metadata.ingress_port});
+                        } else {
+                            cnt_fb_suppressed.count((bit<32>) in_col);
+                        }
+                    }
+                }
             } else {
                 /* The trigger becomes the probe, toward the port set by probe_pairs */
                 hdr.qlr.type = QLR_PROBE;
@@ -317,6 +384,35 @@ control EgressPipe(inout headers hdr,
                    inout metadata meta,
                    inout standard_metadata_t standard_metadata) {
     apply {
+        /*
+         * The clone of a protected packet becomes the feedback: the transport
+         * header is replaced by UDP and the QLR header, the payload is cut.
+         */
+        if (standard_metadata.instance_type == PKT_INSTANCE_TYPE_INGRESS_CLONE) {
+            hdr.tcp.setInvalid();
+            hdr.tcp_options.setInvalid();
+
+            hdr.qlr.setValid();
+            hdr.qlr.type = QLR_FEEDBACK;
+            hdr.qlr.dst = meta.fb_dst;
+            hdr.qlr.value = meta.fb_value;
+
+            hdr.udp.setValid();
+            hdr.udp.src_port = QLR_UDP_PORT;
+            hdr.udp.dst_port = QLR_UDP_PORT;
+            hdr.udp.len = FB_UDP_LEN;
+            hdr.udp.checksum = 0;
+
+            /* It travels backward: addressed to the source of the packet */
+            ipv4_addr_t src_addr = hdr.ipv4.src_addr;
+            hdr.ipv4.src_addr = hdr.ipv4.dst_addr;
+            hdr.ipv4.dst_addr = src_addr;
+            hdr.ipv4.protocol = PROTO_UDP;
+            hdr.ipv4.total_len = FB_IPV4_LEN;
+            hdr.ipv4.ttl = 1;
+
+            truncate(FB_FRAME_LEN);
+        }
     }
 }
 

@@ -215,6 +215,13 @@ P4SwitchNetDevice::ReceiveFromDevice(Ptr<NetDevice> incomingPort,
                                   << " cannot admit in egress packet with size=" << pkt_size
                                   << ", dropping");
 
+            if (P4Pipeline::is_ingress_clone(out_pkt.get()))
+            {
+                // The egress pipeline has not rewritten the clone yet, so it still looks like
+                // the packet it was copied from: tracing it would report a drop of that flow.
+                continue;
+            }
+
             m_p4_pipeline->deparse(out_pkt);
             Ptr<Packet> deparsed_pkt = m_pkt_deparser->get_ns3_packet(std::move(out_pkt));
             m_mmu->LogEgressDrop(outport_n, qid, deparsed_pkt);

@@ -23,6 +23,15 @@ const bit<8> QLR_FEEDBACK = 2;  /* residual cost sent back on a data packet */
 #define N_COLS 8
 #define MAX_DST 256
 
+/* Metadata preserved in the clone that becomes a feedback */
+#define FB_FIELD_LIST 1
+/* v1model instance_type of an ingress-to-egress clone */
+#define PKT_INSTANCE_TYPE_INGRESS_CLONE 1
+/* A feedback on the wire: Ethernet (14) + IPv4 (20) + UDP (8) + QLR (3) */
+const bit<16> FB_IPV4_LEN = 31;
+const bit<16> FB_UDP_LEN = 11;
+const bit<32> FB_FRAME_LEN = 45;
+
 /* Struct to store L4 ports */
 struct l4_lookup_t {
     bit<16> src_port;

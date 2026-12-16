@@ -4,7 +4,8 @@ Generate the bmv2 CLI commands that configure qlr.p4 on every switch.
 
 For each switch it writes s<N>.txt in the destination directory. When QLR is
 active it also writes triggers.csv, the list of (node, neighbor, destination)
-pairs for which the packet generator must ask the node for a probe.
+pairs for which the packet generator must ask the node for a probe (empty in
+the update modes without probes).
 
 Conventions shared with qlr.p4 and the simulator:
   - port 1 of a switch is its host; the n-th neighbor (in edge-list order) is
@@ -15,6 +16,8 @@ Conventions shared with qlr.p4 and the simulator:
 
 import argparse
 import os
+import re
+from fractions import Fraction
 from math import floor
 
 import networkx as nx
@@ -34,11 +37,25 @@ INITIAL_Q = 1
 PRIO_PORT = 1
 PRIO_ANY = 10
 
-# What each update mode sets in qlr_config: (probe_en, use_remote)
+# What each update mode sets in qlr_config: (probe_en, fb_en, use_remote)
 UPDATE_MODES = {
-    "probe": (1, 1),   # periodic probes, local cost + advertised cost
-    "local": (1, 0),   # periodic probes, advertised cost ignored
+    "probe": (1, 0, 1),      # periodic probes, local cost + advertised cost
+    "feedback": (0, 1, 1),   # feedbacks on protected packets only, no probes
+    "local": (1, 0, 0),      # periodic probes, advertised cost ignored
 }
+
+TIME_UNITS_NS = {"ns": 1, "us": 10**3, "ms": 10**6, "s": 10**9}
+
+
+def parse_time_ns(text):
+    """Parse a time such as "1ms", "500us" or "0" into nanoseconds."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(ns|us|ms|s)?", text.strip())
+    if not match or (match.group(2) is None and Fraction(match.group(1)) != 0):
+        raise argparse.ArgumentTypeError(f"invalid time '{text}': expected e.g. 1ms, 500us, 0")
+    value_ns = Fraction(match.group(1)) * TIME_UNITS_NS[match.group(2) or "ns"]
+    if value_ns.denominator != 1 or value_ns >= 2**48:
+        raise argparse.ArgumentTypeError(f"invalid time '{text}': not a 48-bit number of ns")
+    return int(value_ns)
 
 
 def parse_edges_from_string(edges_str):
@@ -165,17 +182,24 @@ def generate_classify(node, network, graph, dst_ids, qlr_active):
     return cmds
 
 
-def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift):
+def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns):
     """
     QLR state of a switch. Returns the commands and the pairs
-    (neighbor, destination identifier) the switch must advertise.
+    (neighbor, destination identifier) the switch advertises with probes.
     """
-    probe_en, use_remote = UPDATE_MODES[update_mode]
-    cmds = [f"table_set_default qlr_config set_config {probe_en} {use_remote} {alpha_shift}"]
+    probe_en, fb_en, use_remote = UPDATE_MODES[update_mode]
+    cmds = [
+        "table_set_default qlr_config set_config "
+        f"{probe_en} {fb_en} {use_remote} {alpha_shift} {t_fb_ns}"
+    ]
     pairs = []
 
     for column in sorted(network[node].values()):
+        port = column + 1
         cmds.append(f"register_write ig_qdepths {column} 1")
+        # Feedbacks go back through the mirror session of the ingress port,
+        # which the simulator binds to the port with the same number
+        cmds.append(f"table_add fb_enable enable_fb {port} => {port}")
 
     for dst in sorted(dags):
         dag = dags[dst]
@@ -185,7 +209,8 @@ def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift):
         for neighbor in sorted(dag.predecessors(node)):
             port = network[node][neighbor] + 1
             cmds.append(f"table_add probe_pairs send_probe {host_subnet(neighbor)} {dst_id} => {port}")
-            pairs.append((neighbor, dst_id))
+            if probe_en:
+                pairs.append((neighbor, dst_id))
 
         if node == dst:
             cmds.append(f"table_add dst_mask set_local {dst_id} => {HOST_PORT}")
@@ -210,7 +235,7 @@ def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift):
     return cmds, pairs
 
 
-def generate_all_commands(dst_path, network, dags, qlr_active, update_mode, alpha_shift):
+def generate_all_commands(dst_path, network, dags, qlr_active, update_mode, alpha_shift, t_fb_ns):
     graph = nx.Graph()
     for node, neighbors in network.items():
         graph.add_edges_from((node, neighbor) for neighbor in neighbors)
@@ -222,7 +247,9 @@ def generate_all_commands(dst_path, network, dags, qlr_active, update_mode, alph
         cmds = [f"register_write node_id_reg 0 {node}"]
         cmds += generate_classify(node, network, graph, dst_ids, qlr_active)
         if qlr_active:
-            qlr_cmds, pairs = generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift)
+            qlr_cmds, pairs = generate_qlr(
+                node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns
+            )
             cmds += qlr_cmds
             triggers += [(node, neighbor, dst_id) for neighbor, dst_id in pairs]
 
@@ -275,7 +302,18 @@ if __name__ == "__main__":
         choices=sorted(UPDATE_MODES),
         default='probe',
         help='How Q-values are updated: "probe" adds the cost advertised by '
-             'periodic probes to the local one, "local" uses the local cost only'
+             'periodic probes to the local one, "feedback" the cost sent back '
+             'by the next hop on protected packets (no probes), "local" uses '
+             'the local cost only'
+    )
+
+    parser.add_argument(
+        '--t-fb',
+        type=parse_time_ns,
+        default=parse_time_ns('1ms'),
+        help='Minimum time between two feedbacks to the same neighbor for the '
+             'same destination, e.g. 1ms, 500us; 0 answers every protected '
+             'packet (default 1ms)'
     )
 
     parser.add_argument(
@@ -299,14 +337,15 @@ if __name__ == "__main__":
     check_topology(network, dags)
 
     dst_ids, triggers = generate_all_commands(
-        dst_path, network, dags, qlr_active, args.update_mode, args.alpha_shift
+        dst_path, network, dags, qlr_active, args.update_mode, args.alpha_shift, args.t_fb
     )
 
     print(f"Destination path: {dst_path}")
     print(f"QLR active: {qlr_active}")
     if qlr_active:
-        print(f"Update mode: {args.update_mode}, alpha shift: {args.alpha_shift}")
+        print(f"Update mode: {args.update_mode}, alpha shift: {args.alpha_shift}, "
+              f"T_fb: {args.t_fb} ns")
         print(f"Destination identifiers (node: id): {dst_ids}")
         for dst, dag in sorted(dags.items()):
             print(f"  destination {dst}: longest path {nx.dag_longest_path_length(dag)} hops")
-        print(f"Advertised (node, neighbor, destination) pairs: {len(triggers)}")
+        print(f"Pairs (node, neighbor, destination) advertised with probes: {len(triggers)}")
