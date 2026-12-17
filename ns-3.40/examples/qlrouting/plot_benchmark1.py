@@ -29,45 +29,15 @@ def main():
             workload_file=os.path.join("resources", "3_nodes", "workloads", f"{wl}.csv"),
         )
 
+        schemes, flow_info = paper_plot.benchmark_schemes(base_path)
+
         paper_plot.plot_throughput_subplots_figure(
             base_path,
             f"microbenchmark-1-throughput-subplots-{wl}",
             congestion_points=congestions,
-            central=True,
-            local=True,
-            labels=["Static", "QLR", "Control Plane", "HP-QLR"],
+            schemes=schemes,
         )
 
-        flow_info = [
-            (
-                22222,
-                "Static",
-                "red",
-                "-.",
-                os.path.join(base_path, "baseline/0/flow_monitor.xml"),
-            ),
-            (
-                22222,
-                "Control Plane",
-                "blue",
-                "--",
-                os.path.join(base_path, "central/0/flow_monitor.xml"),
-            ),
-            (
-                22222,
-                "HP-QLR",
-                "purple",
-                "--",
-                os.path.join(base_path, "local_qlr/0/flow_monitor.xml"),
-            ),
-            (
-                22222,
-                "QLR",
-                "green",
-                "-.",
-                os.path.join(base_path, "qlr/0/flow_monitor.xml"),
-            ),
-        ]
 
         paper_plot.plot_delay_cdf_figure(
             base_path,
@@ -96,9 +66,7 @@ def main():
             f"microbenchmark-1-throughput-delay-ipg-{wl}",
             flow_info,
             congestion_points=congestions,
-            central=True,
-            local=True,
-            labels=["Static", "QLR", "Control Plane", "HP-QLR", ],
+            schemes=schemes,
             delay_ylim=(0.93, 1.001),
             ipg_ylim=(0.98, 1.0003),
             ipg_xlim=(0.03, 1000),

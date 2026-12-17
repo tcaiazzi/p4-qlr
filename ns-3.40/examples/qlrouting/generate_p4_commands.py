@@ -31,7 +31,6 @@ N_COLS = 8          # columns of the Q-table in qlr.p4
 MAX_DST = 256       # entries of each Q-table column in qlr.p4
 MAX_Q = 255         # largest Q-value (8 bits)
 LEVELS = [1, 2, 3, 4]
-INITIAL_Q = 1
 
 # Priorities of the classify table (ternary match): lower wins
 PRIO_PORT = 1
@@ -136,6 +135,14 @@ def level_weight(level, hmax):
     return max(1, floor(level * floor(MAX_Q / hmax) / len(LEVELS)))
 
 
+def idle_costs(dag, dst):
+    """
+    Residual cost of each node toward the destination when every queue is at
+    the lowest level: one per hop of its shortest path in the DAG.
+    """
+    return nx.single_source_shortest_path_length(dag.reverse(copy=False), dst)
+
+
 def check_topology(edges, network, dags):
     links = set()
     for src, dst in edges:
@@ -154,9 +161,12 @@ def check_topology(edges, network, dags):
     for dst, dag in dags.items():
         if not nx.is_directed_acyclic_graph(dag):
             raise ValueError(f"The graph of destination {dst} is not acyclic")
+        reachable = idle_costs(dag, dst)
         for src, nxt in dag.edges:
             if nxt not in network[src]:
                 raise ValueError(f"DAG of destination {dst}: {src}-{nxt} is not a link")
+            if nxt not in reachable:
+                raise ValueError(f"DAG of destination {dst}: {src}-{nxt} does not lead to it")
         hmax = nx.dag_longest_path_length(dag)
         if hmax > MAX_Q:
             raise ValueError(
@@ -239,10 +249,15 @@ def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns
 
         mask = sum(1 << column for column in columns)
         cmds.append(f"table_add dst_mask set_mask {dst_id} => {mask}")
-        for column in columns:
-            cmds.append(f"register_write q_col_{column} {dst_id} {INITIAL_Q}")
 
+        # Q-values start from the cost of the idle network, so that no next
+        # hop looks cheaper than it is before its first update
         hmax = nx.dag_longest_path_length(dag)
+        idle = idle_costs(dag, dst)
+        for nxt in dag.successors(node):
+            initial_q = level_weight(LEVELS[0], hmax) + (idle[nxt] if use_remote else 0)
+            cmds.append(f"register_write q_col_{network[node][nxt]} {dst_id} {initial_q}")
+
         for level in LEVELS:
             weight = level_weight(level, hmax)
             assert hmax * weight <= MAX_Q

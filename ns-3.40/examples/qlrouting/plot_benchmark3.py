@@ -52,45 +52,15 @@ def main():
             #     labels=["Baseline", "QLR", "Control Plane", "HP-QLR"],
             # )
 
+            schemes, flow_info = paper_plot.benchmark_schemes(base_path)
+
             paper_plot.plot_throughput_subplots_figure(
                 base_path,
                 f"microbenchmark-3-throughput-subplots-{congestion_control}-{wl}",
                 congestion_points=congestions,
-                central=True,
-                local=True,
-                labels=["Static", "QLR", "Control Plane", "HP-QLR"],
+                schemes=schemes,
             )
 
-            flow_info = [
-                (
-                    22222,
-                    "Static",
-                    "red",
-                    "-.",
-                    os.path.join(base_path, "baseline/0/flow_monitor.xml"),
-                ),
-                (
-                    22222,
-                    "Control Plane",
-                    "blue",
-                    "--",
-                    os.path.join(base_path, "central/0/flow_monitor.xml"),
-                ),
-                (
-                    22222,
-                    "HP-QLR",
-                    "purple",
-                    "--",
-                    os.path.join(base_path, "local_qlr/0/flow_monitor.xml"),
-                ),
-                (
-                    22222,
-                    "QLR",
-                    "green",
-                    "-.",
-                    os.path.join(base_path, "qlr/0/flow_monitor.xml"),
-                ),
-            ]
 
             paper_plot.plot_delay_cdf_figure(
                 base_path,
@@ -119,9 +89,7 @@ def main():
                 f"microbenchmark-3-throughput-delay-drops-{congestion_control}-{wl}",
                 flow_info,
                 congestion_points=congestions,
-                central=True,
-                local=True,
-                labels=["Static", "QLR", "Control Plane", "HP-QLR"],
+                schemes=schemes,
                 delay_xlim=(0, 600) if congestion_control is not None else (0, 800),
                 delay_ylim=(0.999, 1.00001) if congestion_control == "TcpVegas" else (0.93, 1.001) if congestion_control == "TcpLinuxReno" else (0, 1.01),
                 third_panel="drops",

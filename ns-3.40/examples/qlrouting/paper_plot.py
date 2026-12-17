@@ -2011,12 +2011,16 @@ def _draw_drops_bar(ax, results, schemes, node_id=1, dport=22222, metric="drops"
         bars = ax.bar(labels, percentages, facecolor="none", edgecolor=bar_colors, hatch="//", linewidth=1.5)
     else:
         bars = ax.bar(labels, percentages, color=bar_colors)
-    bar_labels = ax.bar_label(bars, labels=[f"{p:.2f}%" for p in percentages], padding=3, fontsize=11)
+    # With more than the four default schemes the bars are narrower
+    crowded = len(schemes) > 4
+    bar_labels = ax.bar_label(
+        bars, labels=[f"{p:.2f}%" for p in percentages], padding=3, fontsize=8 if crowded else 11
+    )
     for text, color in zip(bar_labels, bar_colors):
         text.set_color(color)
     ax.set_ylabel(ylabel, fontsize=12)
     ax.tick_params(axis="both", which="major", labelsize=12)
-    plt.setp(ax.get_xticklabels(), rotation=20, ha="right")
+    plt.setp(ax.get_xticklabels(), rotation=40 if crowded else 20, ha="right")
     ax.grid(axis="y", linestyle="--", linewidth=0.5)
     ax.set_ylim(0, max(percentages + [1]) * 1.15)
 
@@ -2048,6 +2052,35 @@ def _throughput_schemes(labels, central, local):
     if local:
         schemes.append(("local_qlr", ["purple", "darkpurple"], None, labels[3], "-"))
     return schemes
+
+
+# Schemes compared in the microbenchmarks: results directory, label, color of
+# the throughput line and of the CDF curve, line style of the CDF curve
+BENCHMARK_SCHEMES = [
+    ("baseline", "Static", "red", "-."),
+    ("central", "Control Plane", "blue", "--"),
+    ("local_qlr", "HP-QLR", "purple", "--"),
+    ("qlr", "QLR", "green", "-."),
+    ("feedback", "QLR-FB", "darkorange", ":"),
+    ("hybrid", "QLR-Hybrid", "teal", "-"),
+]
+
+
+def benchmark_schemes(results, dst_port=22222):
+    """Schemes of BENCHMARK_SCHEMES that have results under `results`, as the
+    `schemes` argument of the throughput figures and as the `flow_info` of the
+    CDF figures.
+    """
+    schemes = []
+    flow_info = []
+    for experiment_type, label, color, linestyle in BENCHMARK_SCHEMES:
+        if not os.path.isdir(os.path.join(results, experiment_type)):
+            continue
+        schemes.append((experiment_type, [color, color], None, label, "-"))
+        flow_info.append(
+            (dst_port, label, color, linestyle, os.path.join(results, experiment_type, "0/flow_monitor.xml"))
+        )
+    return schemes, flow_info
 
 
 def _resolve_source_node(results, source_node):
@@ -2114,7 +2147,8 @@ def plot_throughput_subplots_figure(results, figure_name, congestion_points=None
         schemes.sort(key=lambda s: subplot_order.index(s[0]))
     n = len(schemes)
 
-    fig, axes = plt.subplots(n, 1, sharex=True, sharey=True, figsize=(3.5, 3))
+    # Same height per subplot as with the four default schemes
+    fig, axes = plt.subplots(n, 1, sharex=True, sharey=True, figsize=(3.5, 3 * max(n, 4) / 4))
     if n == 1:
         axes = [axes]
 
@@ -2163,7 +2197,8 @@ def plot_throughput_delay_ipg_figure(
         schemes.sort(key=lambda s: subplot_order.index(s[0]))
     n = len(schemes)
 
-    fig = plt.figure(figsize=(11, 3.5))
+    # Same height per throughput subplot as with the four default schemes
+    fig = plt.figure(figsize=(11, 3.5 * max(n, 4) / 4))
     gs = fig.add_gridspec(n, 3, width_ratios=[1, 1, 1], height_ratios=[1] * n, hspace=0.5, wspace=0.4)
 
     tp_axes = [fig.add_subplot(gs[i, 0]) for i in range(n)]
