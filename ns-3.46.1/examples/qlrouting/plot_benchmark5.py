@@ -24,8 +24,9 @@ ALPHA_SCHEMES = [("baseline", "Static", "red", "-.")] + [
 ]
 
 # The receiver counts as stalled between two packets of the protected flow that
-# are farther apart than this (at 100 Mbps they are about 0.12 ms apart)
-STALL_MS = 5
+# are farther apart than this: several times the gap of an undisturbed flow,
+# which stays below 0.25 ms at 100 Mbps
+STALL_MS = 1
 
 
 def protected_flow_stats(scheme_dir, dst_port=22222):

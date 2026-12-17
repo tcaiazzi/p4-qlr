@@ -2061,7 +2061,7 @@ BENCHMARK_SCHEMES = [
     ("central", "Control Plane", "blue", "--"),
     ("local_qlr", "HP-QLR", "purple", "--"),
     ("qlr", "QLR", "green", "-."),
-    ("probe", "QLR-Probe", "teal", "-"),
+    ("probe", "QLR-Probe", "deepskyblue", "-"),
     ("feedback", "QLR-FB", "darkorange", ":"),
 ]
 
@@ -2096,14 +2096,16 @@ def _resolve_source_node(results, source_node):
     return detected
 
 
-def plot_throughput_figure(results, figure_name, congestion_points=None, central=False, local=False, labels=None, source_node=None):
+def plot_throughput_figure(results, figure_name, congestion_points=None, central=False, local=False, labels=None, source_node=None, schemes=None):
     source_node = _resolve_source_node(results, source_node)
+    if schemes is None:
+        schemes = _throughput_schemes(labels, central, local)
     plt.figure(figsize=(5, 3))
     ax = plt.gca()
     plt.grid(linestyle="--", linewidth=0.5)
 
     # plot Baseline first, then QLR so QLR is drawn on top
-    for experiment_type, colors, marker, label, linestyle in _throughput_schemes(labels, central, local):
+    for experiment_type, colors, marker, label, linestyle in schemes:
         _plot_throughput_line(ax, results, source_node, experiment_type, colors, marker, label, linestyle)
 
     _finish_throughput_axes(ax, congestion_points)
@@ -2258,12 +2260,14 @@ def plot_throughput_and_delay_cdf_figure(
     results, flow_info, figure_name,
     congestion_points=None, central=False, local=False, labels=None, source_node=None,
     delay_xlim=(0, 700), delay_ylim=(0.95, 1.001),
+    schemes=None,
 ):
     """One combined figure per workload: throughput over time on top, delay
     CDF on the bottom -- a single shared legend above the top panel.
     """
     source_node = _resolve_source_node(results, source_node)
-    schemes = _throughput_schemes(labels, central, local)
+    if schemes is None:
+        schemes = _throughput_schemes(labels, central, local)
 
     fig, (ax_tp, ax_delay) = plt.subplots(2, 1, figsize=(4, 6))
 
@@ -2286,7 +2290,9 @@ def plot_throughput_and_delay_cdf_figure(
     if handles:
         # Centered on the whole figure (not just the axes box), so the
         # left-side y-axis label doesn't pull it off-center visually.
-        fig.legend(handles=handles, labels=legend_labels, loc="upper center", bbox_to_anchor=(0.6, 1.05), ncol=3, prop={"size": 12}, columnspacing=1.0, handletextpad=0.5)
+        # Anchored by its bottom edge, so a legend that wraps on two rows grows
+        # upward instead of covering the throughput panel.
+        fig.legend(handles=handles, labels=legend_labels, loc="lower center", bbox_to_anchor=(0.6, 0.99), ncol=3, prop={"size": 12}, columnspacing=1.0, handletextpad=0.5)
     plt.savefig(
         os.path.join(figures_path, f"{figure_name}.pdf"),
         format="pdf",
