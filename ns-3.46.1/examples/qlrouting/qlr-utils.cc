@@ -783,7 +783,7 @@ std::map<uint32_t, std::vector<ProbeTrigger>> probeTriggers;
 void
 sendProbeTriggers(uint32_t node, Time period)
 {
-    for (const auto& trigger : probeTriggers[node])
+    for (const auto& trigger : probeTriggers.at(node))
     {
         // QLR header: type, destination, value (filled in by the switch)
         const uint8_t payload[3] = {QLR_TRIGGER, trigger.dstId, 0};
@@ -853,7 +853,12 @@ installProbeTriggers(NodeContainer hosts, std::string triggersFilePath, Time per
     {
         // Uniform in [0, period)
         Time offset = NanoSeconds(static_cast<int64_t>(phase->GetValue(0, period.GetNanoSeconds())));
-        Simulator::Schedule(start + offset, &sendProbeTriggers, item.first, period);
+        // The triggers are events of the host that sends them
+        Simulator::ScheduleWithContext(hosts.Get(item.first)->GetId(),
+                                       start + offset,
+                                       &sendProbeTriggers,
+                                       item.first,
+                                       period);
     }
 
     NS_LOG_INFO("Installed " << count << " probe triggers on " << probeTriggers.size()
@@ -881,7 +886,7 @@ dumpQlrCounters(NodeContainer switches,
         auto it = p4SwitchMap.find(switches.Get(i));
         if (it == p4SwitchMap.end() || it->second->m_p4_pipeline == nullptr)
         {
-            // The pipeline is created by the first packet: a switch that saw none has none
+            // A switch that was never initialized has no pipeline
             continue;
         }
         Ptr<P4SwitchNetDevice> p4Device = it->second;
