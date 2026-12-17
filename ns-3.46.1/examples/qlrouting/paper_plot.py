@@ -2066,14 +2066,14 @@ BENCHMARK_SCHEMES = [
 ]
 
 
-def benchmark_schemes(results, dst_port=22222):
-    """Schemes of BENCHMARK_SCHEMES that have results under `results`, as the
-    `schemes` argument of the throughput figures and as the `flow_info` of the
-    CDF figures.
+def benchmark_schemes(results, dst_port=22222, table=None):
+    """Schemes of `table` (BENCHMARK_SCHEMES by default) that have results
+    under `results`, as the `schemes` argument of the throughput figures and as
+    the `flow_info` of the CDF figures.
     """
     schemes = []
     flow_info = []
-    for experiment_type, label, color, linestyle in BENCHMARK_SCHEMES:
+    for experiment_type, label, color, linestyle in table or BENCHMARK_SCHEMES:
         if not os.path.isdir(os.path.join(results, experiment_type)):
             continue
         schemes.append((experiment_type, [color, color], None, label, "-"))
@@ -2189,6 +2189,7 @@ def plot_throughput_delay_ipg_figure(
     schemes=None,
     third_panel="ipg",
     drops_node_id=1, drops_dport=22222, drops_metric="drops",
+    time_xlim=(1, 4.2), time_xticks=(1, 2, 3, 4),
 ):
     source_node = _resolve_source_node(results, source_node)
     if schemes is None:
@@ -2213,8 +2214,8 @@ def plot_throughput_delay_ipg_figure(
     for ax in tp_axes[:-1]:
         ax.tick_params(axis='x', which='both', labelbottom=False)
     tp_axes[-1].set_xlabel("Time [s]", fontsize=12)
-    tp_axes[-1].set_xlim(1,4.2)
-    tp_axes[-1].set_xticks([1,2,3,4])
+    tp_axes[-1].set_xlim(*time_xlim)
+    tp_axes[-1].set_xticks(list(time_xticks))
     fig.supylabel("RX Throughput [Mbps]", fontsize=12, x=0.07)
 
     ax_delay = fig.add_subplot(gs[:, 1])
