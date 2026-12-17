@@ -32,7 +32,7 @@ do
 
         mkdir -p results/${RESULTS_DIR}/central/0
 
-        QLR_ACTIVE=1 P4_PROGRAM=examples/qlrouting/qlr_build/qlr.json P4_COMMANDS="examples/qlrouting/resources/" EXPERIMENT_NAME=${EXPERIMENT_NAME} CONGESTION_CONTROL=${CONGESTION_CONTROL} WORKLOAD_FILE=${WORKLOAD_FILE} EDGES="0,1;1,2;0,3;3,4;2,4" HOSTS="1,1,1,1,1" SWITCHES=5 DAGS="0:1-0,2-1,3-0,4-3,2-4;1:0-1,2-1,3-0,4-3,4-2;2:0-1,1-2,0-3,3-4,4-2;3:0-3,4-3,1-0,2-1;4:3-4,2-4,1-2,0-1,0-3" QLR_UPDATE_INTERVAL=${CONTROLPLANE_SPEED} END=${END} DUMP_TRAFFIC=$DUMP_TRAFFIC bash run_experiment.sh
+        QLR_ACTIVE=1 UPDATE_MODE=probe P4_PROGRAM=examples/qlrouting/qlr_build/qlr.json P4_COMMANDS="examples/qlrouting/resources/" EXPERIMENT_NAME=${EXPERIMENT_NAME} CONGESTION_CONTROL=${CONGESTION_CONTROL} WORKLOAD_FILE=${WORKLOAD_FILE} EDGES="0,1;1,2;0,3;3,4;2,4" HOSTS="1,1,1,1,1" SWITCHES=5 DAGS="0:1-0,2-1,3-0,4-3,2-4;1:0-1,2-1,3-0,4-3,4-2;2:0-1,1-2,0-3,3-4,4-2;3:0-3,4-3,1-0,2-1;4:3-4,2-4,1-2,0-1,0-3" QLR_UPDATE_INTERVAL=${CONTROLPLANE_SPEED} END=${END} DUMP_TRAFFIC=$DUMP_TRAFFIC bash run_experiment.sh
         cp -R results/${RESULTS_DIR}/qlr_1/0/* results/${RESULTS_DIR}/central/0
         rm -rf results/${RESULTS_DIR}/qlr_1/0
 
@@ -48,8 +48,8 @@ do
         cp -R results/${RESULTS_DIR}/qlr_1/0/* results/${RESULTS_DIR}/qlr/0
         rm -rf results/${RESULTS_DIR}/qlr_1
 
-        # The update modes other than the periodic probes of the "qlr" variant
-        for UPDATE_MODE in feedback hybrid; do
+        # Ablation of the hybrid update of the "qlr" variant: probes only and feedbacks only
+        for UPDATE_MODE in probe feedback; do
             QLR_ACTIVE=1 UPDATE_MODE=${UPDATE_MODE} P4_PROGRAM=examples/qlrouting/qlr_build/qlr.json P4_COMMANDS="examples/qlrouting/resources/" EXPERIMENT_NAME=${EXPERIMENT_NAME} CONGESTION_CONTROL=${CONGESTION_CONTROL} WORKLOAD_FILE=${WORKLOAD_FILE} EDGES="0,1;1,2;0,3;3,4;2,4" HOSTS="1,1,1,1,1" SWITCHES=5 DAGS="0:1-0,2-1,3-0,4-3,2-4;1:0-1,2-1,3-0,4-3,4-2;2:0-1,1-2,0-3,3-4,4-2;3:0-3,4-3,1-0,2-1;4:3-4,2-4,1-2,0-1,0-3" END=${END} DUMP_TRAFFIC=$DUMP_TRAFFIC bash run_experiment.sh
             mkdir -p results/${RESULTS_DIR}/${UPDATE_MODE}/0
             cp -R results/${RESULTS_DIR}/qlr_1/0/* results/${RESULTS_DIR}/${UPDATE_MODE}/0

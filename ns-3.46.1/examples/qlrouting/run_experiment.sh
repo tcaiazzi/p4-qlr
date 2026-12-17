@@ -32,7 +32,7 @@ THREADS="${THREADS:-0}"  # Unison threads (0: sequential simulator)
 if [ "$QLR_MODE" = "local" ]; then
     UPDATE_MODE="${UPDATE_MODE:-local}"
 else
-    UPDATE_MODE="${UPDATE_MODE:-probe}"
+    UPDATE_MODE="${UPDATE_MODE:-hybrid}"
 fi
 T_PROBE="${T_PROBE:-5120us}"      # period of the probes of each (neighbor, destination) pair
 T_FB="${T_FB:-1ms}"               # minimum time between two feedbacks of a pair (0: every packet)

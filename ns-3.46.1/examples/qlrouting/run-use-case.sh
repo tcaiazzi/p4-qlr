@@ -250,6 +250,7 @@ for seed in "${sweep_seeds[@]}"; do
                 HOSTS="$HOSTS" \
                 SWITCHES="$SWITCHES" \
                 QLR_UPDATE_INTERVAL="$controlplane_speed" \
+                UPDATE_MODE=probe \
                 END="$end_time" \
                 DUMP_TRAFFIC="$dump_traffic" \
                 bash run_experiment.sh

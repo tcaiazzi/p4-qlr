@@ -2061,8 +2061,8 @@ BENCHMARK_SCHEMES = [
     ("central", "Control Plane", "blue", "--"),
     ("local_qlr", "HP-QLR", "purple", "--"),
     ("qlr", "QLR", "green", "-."),
+    ("probe", "QLR-Probe", "teal", "-"),
     ("feedback", "QLR-FB", "darkorange", ":"),
-    ("hybrid", "QLR-Hybrid", "teal", "-"),
 ]
 
 
