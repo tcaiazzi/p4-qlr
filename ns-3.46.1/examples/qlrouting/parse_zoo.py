@@ -246,6 +246,18 @@ if __name__ == "__main__":
         print(f"Error: {exc}")
         sys.exit(1)
 
+    # A GraphML file with parallel links is read as a multigraph. QLR has one
+    # port per neighbor, so parallel links collapse into one and self-loops go.
+    links_read = G.number_of_edges()
+    G = nx.Graph(G)
+    G.remove_edges_from(list(nx.selfloop_edges(G)))
+    if G.number_of_edges() != links_read:
+        print(
+            f"[simple-graph] rimossi {links_read - G.number_of_edges()} archi "
+            f"paralleli o self-loop",
+            file=sys.stderr,
+        )
+
     host_set = None
     if args.hosts is not None:
         host_flags = [h.strip() for h in args.hosts.split(",") if h.strip()]

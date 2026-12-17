@@ -58,5 +58,5 @@ do
     done
 done
 
-chmod -R 777 figures
+chmod -R 777 figures 2>/dev/null || true
 

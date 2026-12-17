@@ -333,7 +333,7 @@ if __name__ == "__main__":
     parser.add_argument(
         '--update-mode',
         choices=sorted(UPDATE_MODES),
-        default='probe',
+        default='hybrid',
         help='How Q-values are updated: "probe" adds the cost advertised by '
              'periodic probes to the local one, "feedback" the cost sent back '
              'by the next hop on protected packets (no probes), "hybrid" '
