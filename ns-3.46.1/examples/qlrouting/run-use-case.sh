@@ -52,6 +52,8 @@ protected_number_of_flow="${WORKLOAD_PROTECTED_NUMBER_OF_FLOW:-1}"
 # ---------------------------------------------------------------------------
 sweep_seeds_csv="${SWEEP_SEEDS:-1234,1312,7262,1927,2023,3141,2718}"
 sweep_protected_flow_counts_csv="${SWEEP_PROTECTED_FLOW_COUNTS:-1,5,10,20,50}"
+# Names of the profiles of profile_matrix to run, comma separated (empty: all)
+sweep_profiles_csv="${SWEEP_PROFILES:-}"
 sweep_dry_run="${SWEEP_DRY_RUN:-0}"
 
 # Which experiment types to run (1 = enabled, 0 = skip)
@@ -59,6 +61,25 @@ run_baseline="${RUN_BASELINE:-1}"
 run_central="${RUN_CENTRAL:-1}"
 run_local_qlr="${RUN_LOCAL_QLR:-1}"
 run_qlr="${RUN_QLR:-1}"
+# Variants of "qlr" (hybrid update), off by default: probes only, feedbacks
+# only, learning rate 1/8, no limit on the feedbacks into a congested port
+run_probe="${RUN_PROBE:-0}"
+run_feedback="${RUN_FEEDBACK:-0}"
+run_qlr_alpha3="${RUN_QLR_ALPHA3:-0}"
+run_qlr_nolimit="${RUN_QLR_NOLIMIT:-0}"
+
+# Experiment types, in the order they run:
+#   results subdirectory | QLR_ACTIVE | enabled | settings for run_experiment.sh
+variants=(
+    "baseline|0|$run_baseline|"
+    "central|1|$run_central|QLR_UPDATE_INTERVAL=$controlplane_speed UPDATE_MODE=probe"
+    "local_qlr|1|$run_local_qlr|QLR_MODE=local"
+    "qlr|1|$run_qlr|"
+    "probe|1|$run_probe|UPDATE_MODE=probe"
+    "feedback|1|$run_feedback|UPDATE_MODE=feedback"
+    "qlr_alpha3|1|$run_qlr_alpha3|ALPHA_SHIFT=3"
+    "qlr_nolimit|1|$run_qlr_nolimit|FB_PORT_BUDGET=0,0,0,0"
+)
 
 # Topology identity / output isolation.
 # topo_prefix defaults to the topology file's basename (abilene.topology ->
@@ -71,6 +92,33 @@ workloads_dir="resources/${resources_tag}/workloads"
 
 IFS=',' read -r -a sweep_seeds               <<< "$sweep_seeds_csv"
 IFS=',' read -r -a sweep_protected_flow_counts <<< "$sweep_protected_flow_counts_csv"
+
+# Runs one experiment type on the current workload and moves its results to
+# results/<results_dir>/<name>/0, replacing the ones of a previous run.
+run_variant() {
+    local name="$1" qlr_active="$2"
+    shift 2
+
+    env QLR_ACTIVE="$qlr_active" \
+        P4_PROGRAM=examples/qlrouting/qlr_build/qlr.json \
+        EXPERIMENT_NAME="$topo_prefix" \
+        RESOURCES_TAG="$resources_tag" \
+        CONGESTION_CONTROL="$congestion_control" \
+        WORKLOAD_FILE="examples/qlrouting/$workload_file" \
+        DAGS="$DAGS" \
+        EDGES="$EDGES" \
+        HOSTS="$HOSTS" \
+        SWITCHES="$SWITCHES" \
+        END="$end_time" \
+        DUMP_TRAFFIC="$dump_traffic" \
+        "$@" \
+        bash run_experiment.sh
+
+    rm -rf "results/${results_dir}/${name}/0"
+    mkdir -p "results/${results_dir}/${name}/0"
+    cp -R "results/${results_dir}/qlr_${qlr_active}/0/"* "results/${results_dir}/${name}/0/"
+    rm -rf "results/${results_dir}/qlr_${qlr_active}"
+}
 
 # ---------------------------------------------------------------------------
 # Profile matrix
@@ -94,6 +142,20 @@ profile_matrix=(
     # Long-event variants (central can react to each -> schemes converge):
     # "heavy-2|1Mbps|64,512,1400|2|250Mbps|1400|0.5|2.0|0.2|0.2"
 )
+
+if [[ -n "$sweep_profiles_csv" ]]; then
+    selected_profiles=()
+    for profile_entry in "${profile_matrix[@]}"; do
+        if [[ ",$sweep_profiles_csv," == *",${profile_entry%%|*},"* ]]; then
+            selected_profiles+=("$profile_entry")
+        fi
+    done
+    if [[ "${#selected_profiles[@]}" -eq 0 ]]; then
+        echo "ERROR: no profile of profile_matrix matches SWEEP_PROFILES=$sweep_profiles_csv" >&2
+        exit 1
+    fi
+    profile_matrix=("${selected_profiles[@]}")
+fi
 
 mkdir -p "$workloads_dir"
 
@@ -190,6 +252,12 @@ for seed in "${sweep_seeds[@]}"; do
                 echo "DRY_RUN (experiment): CONGESTION_CONTROL=$congestion_control END=$end_time" \
                      "WORKLOAD_FILE=examples/qlrouting/$workload_file" \
                      "EDGES=... HOSTS=$HOSTS SWITCHES=$SWITCHES DUMP_TRAFFIC=$dump_traffic bash run_experiment.sh"
+                for variant_entry in "${variants[@]}"; do
+                    IFS='|' read -r variant_name variant_qlr_active variant_enabled variant_settings <<< "$variant_entry"
+                    if [[ "$variant_enabled" == "1" ]]; then
+                        echo "DRY_RUN (variant): $variant_name QLR_ACTIVE=$variant_qlr_active $variant_settings" >&2
+                    fi
+                done
                 continue
             fi
 
@@ -213,96 +281,14 @@ for seed in "${sweep_seeds[@]}"; do
             # ----------------------------------------------------------------
             results_dir="${topo_prefix}_${congestion_control}_${workload_base}"
 
-            # --- baseline (no QLR) ---
-            if [[ "$run_baseline" == "1" ]]; then
-                mkdir -p "results/${results_dir}/baseline/0"
-
-                QLR_ACTIVE=0 \
-                P4_PROGRAM=examples/qlrouting/qlr_build/qlr.json \
-                EXPERIMENT_NAME="$topo_prefix" \
-                RESOURCES_TAG="$resources_tag" \
-                CONGESTION_CONTROL="$congestion_control" \
-                WORKLOAD_FILE="examples/qlrouting/$workload_file" \
-                DAGS="$DAGS" \
-                EDGES="$EDGES" \
-                HOSTS="$HOSTS" \
-                SWITCHES="$SWITCHES" \
-                END="$end_time" \
-                DUMP_TRAFFIC="$dump_traffic" \
-                bash run_experiment.sh
-
-                cp -R "results/${results_dir}/qlr_0/0/"* "results/${results_dir}/baseline/0/"
-                rm -rf "results/${results_dir}/qlr_0"
-            fi
-
-            # --- central (slow control plane at CONTROLPLANE_SPEED) ---
-            if [[ "$run_central" == "1" ]]; then
-                mkdir -p "results/${results_dir}/central/0"
-
-                QLR_ACTIVE=1 \
-                P4_PROGRAM=examples/qlrouting/qlr_build/qlr.json \
-                EXPERIMENT_NAME="$topo_prefix" \
-                RESOURCES_TAG="$resources_tag" \
-                CONGESTION_CONTROL="$congestion_control" \
-                WORKLOAD_FILE="examples/qlrouting/$workload_file" \
-                DAGS="$DAGS" \
-                EDGES="$EDGES" \
-                HOSTS="$HOSTS" \
-                SWITCHES="$SWITCHES" \
-                QLR_UPDATE_INTERVAL="$controlplane_speed" \
-                UPDATE_MODE=probe \
-                END="$end_time" \
-                DUMP_TRAFFIC="$dump_traffic" \
-                bash run_experiment.sh
-
-                cp -R "results/${results_dir}/qlr_1/0/"* "results/${results_dir}/central/0/"
-                rm -rf "results/${results_dir}/qlr_1"
-            fi
-
-            # --- qlr local (fast control plane, local mode) ---
-            if [[ "$run_local_qlr" == "1" ]]; then
-                mkdir -p "results/${results_dir}/local_qlr/0"
-
-                QLR_ACTIVE=1 \
-                P4_PROGRAM=examples/qlrouting/qlr_build/qlr.json \
-                EXPERIMENT_NAME="$topo_prefix" \
-                RESOURCES_TAG="$resources_tag" \
-                CONGESTION_CONTROL="$congestion_control" \
-                WORKLOAD_FILE="examples/qlrouting/$workload_file" \
-                DAGS="$DAGS" \
-                EDGES="$EDGES" \
-                HOSTS="$HOSTS" \
-                SWITCHES="$SWITCHES" \
-                QLR_MODE=local \
-                END="$end_time" \
-                DUMP_TRAFFIC="$dump_traffic" \
-                bash run_experiment.sh
-
-                cp -R "results/${results_dir}/qlr_1/0/"* "results/${results_dir}/local_qlr/0/"
-                rm -rf "results/${results_dir}/qlr_1"
-            fi
-
-            # --- qlr (fast control plane, default interval) ---
-            if [[ "$run_qlr" == "1" ]]; then
-                mkdir -p "results/${results_dir}/qlr/0"
-
-                QLR_ACTIVE=1 \
-                P4_PROGRAM=examples/qlrouting/qlr_build/qlr.json \
-                EXPERIMENT_NAME="$topo_prefix" \
-                RESOURCES_TAG="$resources_tag" \
-                CONGESTION_CONTROL="$congestion_control" \
-                WORKLOAD_FILE="examples/qlrouting/$workload_file" \
-                DAGS="$DAGS" \
-                EDGES="$EDGES" \
-                HOSTS="$HOSTS" \
-                SWITCHES="$SWITCHES" \
-                END="$end_time" \
-                DUMP_TRAFFIC="$dump_traffic" \
-                bash run_experiment.sh
-
-                cp -R "results/${results_dir}/qlr_1/0/"* "results/${results_dir}/qlr/0/"
-                rm -rf "results/${results_dir}/qlr_1"
-            fi
+            for variant_entry in "${variants[@]}"; do
+                IFS='|' read -r variant_name variant_qlr_active variant_enabled variant_settings <<< "$variant_entry"
+                if [[ "$variant_enabled" != "1" ]]; then
+                    continue
+                fi
+                read -r -a variant_env <<< "$variant_settings"
+                run_variant "$variant_name" "$variant_qlr_active" ${variant_env[@]+"${variant_env[@]}"}
+            done
         done
     done
 done

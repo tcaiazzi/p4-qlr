@@ -3,13 +3,28 @@ import re
 
 import paper_plot
 
+# Master system table: (flag, label, color, cdf_linestyle, hist_hatch, subdir).
+# A system without results is left out of the figures, so the variants of QLR
+# (see run-use-case.sh) show up only where they were run.
+SYSTEMS = [
+    (True,  "Static",  "red",    "-",    "//",    "baseline"),
+    (True,  "Control Plane",   "blue",   ":",    "+",     "central"),
+    (True,  "HP-QLR", "purple", "--",   "\\\\",  "local_qlr"),
+    (True,  "QLR",       "green",  "-.",   "||",    "qlr"),
+    (True,  "QLR-Probe", "deepskyblue", "-", "..", "probe"),
+    (True,  "QLR-FB", "darkorange", ":", "xx", "feedback"),
+    (True,  "QLR α=1/8", "olive", "--", "--", "qlr_alpha3"),
+    (True,  "QLR no limit", "gray", "-.", "oo", "qlr_nolimit"),
+]
+
 
 def plot_for_link_selection(link_selection_value, results_path, workload_csv_dir, _SYSTEMS, topology_tag):
     # Full sel_tag as embedded in results/ directory names by run-use-case.sh
     # (e.g. "deepest" -> "seldeepest"), used to filter which experiments this
     # pass processes and to isolate this variant's output directory.
     congestion_link_selection = f"sel{link_selection_value}"
-    figures_root = os.path.join("use_case_figures", topology_tag)
+    # USE_CASE_FIGURES_ROOT: write somewhere else than the figures tracked in git
+    figures_root = os.path.join(os.environ.get("USE_CASE_FIGURES_ROOT", "use_case_figures"), topology_tag)
     base_figures_path = os.path.join(figures_root, f"use-case-dense-6-{congestion_link_selection}")
     aggregate_figures_path = os.path.join(base_figures_path, "aggregate")
     os.makedirs(base_figures_path, exist_ok=True)
@@ -276,20 +291,16 @@ def main():
     # used at run time). Drives both the results_<topology> dir this pass
     # reads from and resources/<topology>/workloads it reads SLO/CE data
     # from. Figures for each topology land in use_case_figures/<topology>.
-    topologies = ("abilene", "atlanta", "pdh")
-
-    # Master system table: (flag, label, color, cdf_linestyle, hist_hatch, subdir)
-    _SYSTEMS = [
-        (True,  "Static",  "red",    "-",    "//",    "baseline"),
-        (True,  "Control Plane",   "blue",   ":",    "+",     "central"),
-        (True,  "HP-QLR", "purple", "--",   "\\\\",  "local_qlr"),
-        (True,  "QLR",       "green",  "-.",   "||",    "qlr"),
-
-    ]
+    # USE_CASE_TOPOLOGIES: comma separated subset, e.g. "abilene"
+    topologies = tuple(os.environ.get("USE_CASE_TOPOLOGIES", "abilene,atlanta,pdh").split(","))
+    _SYSTEMS = SYSTEMS
 
     for resources_tag in topologies:
         results_path = f"results_{resources_tag}"
         workload_csv_dir = f"resources/{resources_tag}/workloads"
+        if not os.path.isdir(results_path):
+            print(f"Skipping {resources_tag}: no {results_path} directory")
+            continue
 
         # Both congestion-link-selection variants, each in its own output
         # directory (see run-dense.sh, which generates both datasets in one call).
