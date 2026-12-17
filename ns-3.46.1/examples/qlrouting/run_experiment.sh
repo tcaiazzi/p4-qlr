@@ -37,6 +37,11 @@ fi
 T_PROBE="${T_PROBE:-5120us}"      # period of the probes of each (neighbor, destination) pair
 T_FB="${T_FB:-1ms}"               # minimum time between two feedbacks of a pair (0: every packet)
 ALPHA_SHIFT="${ALPHA_SHIFT:-0}"   # learning rate 2^-ALPHA_SHIFT
+# Feedback budget of a port for each congestion level of its queue, e.g.
+# "100us,1ms,1ms,1ms". Empty: the default of generate_p4_commands.py, which in
+# the hybrid mode is "0,off,off,off" (no feedback into a congested queue);
+# "0,0,0,0": no budget
+FB_PORT_BUDGET="${FB_PORT_BUDGET:-}"
 
 # Commands live in a topology-named directory (defaults to "<N>_nodes" for
 # standalone/microbenchmark runs). The commands are both GENERATED here and
@@ -70,8 +75,8 @@ mkdir -p $result_path
 
 # Generate commands into the same topology-named dir that is passed to the
 # simulator (--p4-command above), so tables always match the running topology.
-echo "Generating P4 commands with command: python3 generate_p4_commands.py \"${commands_reldir}\" ${QLR_ACTIVE} --edges \"$EDGES\" --host-vector \"$HOSTS\" --dags \"$DAGS\" --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE"
-python3 generate_p4_commands.py "${commands_reldir}" ${QLR_ACTIVE} --edges $EDGES --host-vector $HOSTS --dags $DAGS --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE || exit 1
+echo "Generating P4 commands with command: python3 generate_p4_commands.py \"${commands_reldir}\" ${QLR_ACTIVE} --edges \"$EDGES\" --host-vector \"$HOSTS\" --dags \"$DAGS\" --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE ${FB_PORT_BUDGET:+--fb-port-budget $FB_PORT_BUDGET}"
+python3 generate_p4_commands.py "${commands_reldir}" ${QLR_ACTIVE} --edges $EDGES --host-vector $HOSTS --dags $DAGS --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE ${FB_PORT_BUDGET:+--fb-port-budget $FB_PORT_BUDGET} || exit 1
 
 (cd p4src && p4c -o ../qlr_build ./qlr.p4) || exit 1
 

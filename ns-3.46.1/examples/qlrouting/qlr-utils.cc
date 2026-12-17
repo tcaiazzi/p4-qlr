@@ -876,6 +876,7 @@ dumpQlrCounters(NodeContainer switches,
                                                       "cnt_fb_tx",
                                                       "cnt_fb_rx",
                                                       "cnt_fb_suppressed",
+                                                      "cnt_fb_tx_cong",
                                                       "cnt_qlr_drop"};
 
     std::ofstream out(fileName);

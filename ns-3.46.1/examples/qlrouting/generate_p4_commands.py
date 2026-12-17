@@ -44,6 +44,10 @@ UPDATE_MODES = {
     "local": (1, 0, 0, 0),      # periodic probes, advertised cost ignored
 }
 
+# Feedback budget of a port for each congestion level of its queue, when the
+# mode has probes too: no feedback joins a congested queue, the probes cover it
+DEFAULT_FB_PORT_BUDGET = "0,off,off,off"
+
 TIME_UNITS_NS = {"ns": 1, "us": 10**3, "ms": 10**6, "s": 10**9}
 
 
@@ -56,6 +60,27 @@ def parse_time_ns(text):
     if value_ns.denominator != 1 or value_ns >= 2**48:
         raise argparse.ArgumentTypeError(f"invalid time '{text}': not a 48-bit number of ns")
     return int(value_ns)
+
+
+def parse_fb_port_budget(text):
+    """
+    Parse the feedback budget of a port, one value per congestion level of its
+    queue: "0" leaves the feedbacks as they are, a time is the budget interval
+    of the port, "off" sends no feedback. E.g. "100us,1ms,1ms,1ms" or
+    "0,off,off,off". Returns None, nanoseconds or "off" for each level.
+    """
+    values = [value.strip() for value in text.split(",")]
+    if len(values) != len(LEVELS):
+        raise argparse.ArgumentTypeError(
+            f"invalid budget '{text}': expected {len(LEVELS)} values, one per level"
+        )
+    budget = []
+    for value in values:
+        if value == "off":
+            budget.append("off")
+        else:
+            budget.append(parse_time_ns(value) or None)
+    return budget
 
 
 def parse_edges_from_string(edges_str):
@@ -208,7 +233,40 @@ def generate_classify(node, network, graph, dst_ids, qlr_active):
     return cmds
 
 
-def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns, t_probe_ns):
+def generate_fb_limits(node, network, dags, t_fb_ns, t_probe_ns, cov_en, fb_port_budget):
+    """
+    Feedback limits of the ports of a switch. The budget of a port is shared
+    in equal parts by the destinations its neighbor reaches through this
+    switch: with n of them and a budget interval tau, a pair gets a feedback
+    at most every max(t_fb, n * tau), so the port carries at most 1 / tau
+    feedbacks per second and no pair is left out.
+    """
+    cmds = []
+    for neighbor, column in sorted(network[node].items(), key=lambda item: item[1]):
+        port = column + 1
+        pairs = sum(1 for dag in dags.values() if dag.has_edge(neighbor, node))
+        slower = []
+        for level, budget in zip(LEVELS, fb_port_budget):
+            if budget is None:
+                continue
+            if budget == "off":
+                cmds.append(f"table_add fb_limits block_fb {port} {level} =>")
+                continue
+            period = max(t_fb_ns, pairs * budget)
+            if period == t_fb_ns:
+                continue
+            cmds.append(f"table_add fb_limits set_fb_period {port} {level} => {period}")
+            if cov_en and period > t_probe_ns:
+                slower.append(level)
+        if slower:
+            print(f"NOTE: node {node} port {port}, {pairs} destinations share the feedback "
+                  f"budget: at levels {slower} a destination gets a feedback less often than "
+                  "a probe, and the probes take over")
+    return cmds
+
+
+def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns, t_probe_ns,
+                 fb_port_budget=None):
     """
     QLR state of a switch. Returns the commands and the pairs
     (neighbor, destination identifier) the switch advertises with probes.
@@ -226,6 +284,11 @@ def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns
         # Feedbacks go back through the mirror session of the ingress port,
         # which the simulator binds to the port with the same number
         cmds.append(f"table_add fb_enable enable_fb {port} => {port}")
+
+    if fb_en and fb_port_budget:
+        cmds += generate_fb_limits(
+            node, network, dags, t_fb_ns, t_probe_ns, cov_en, fb_port_budget
+        )
 
     for dst in sorted(dags):
         dag = dags[dst]
@@ -267,7 +330,8 @@ def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns
 
 
 def generate_all_commands(
-    dst_path, network, dags, qlr_active, update_mode, alpha_shift, t_fb_ns, t_probe_ns
+    dst_path, network, dags, qlr_active, update_mode, alpha_shift, t_fb_ns, t_probe_ns,
+    fb_port_budget=None
 ):
     graph = nx.Graph()
     for node, neighbors in network.items():
@@ -281,7 +345,8 @@ def generate_all_commands(
         cmds += generate_classify(node, network, graph, dst_ids, qlr_active)
         if qlr_active:
             qlr_cmds, pairs = generate_qlr(
-                node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns, t_probe_ns
+                node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns, t_probe_ns,
+                fb_port_budget
             )
             cmds += qlr_cmds
             triggers += [(node, neighbor, dst_id) for neighbor, dst_id in pairs]
@@ -367,9 +432,23 @@ if __name__ == "__main__":
         help='Learning rate as a shift: alpha = 2^-shift (default 0, alpha = 1)'
     )
 
+    parser.add_argument(
+        '--fb-port-budget',
+        type=parse_fb_port_budget,
+        default=None,
+        help='Feedback budget of a port for each congestion level of its '
+             'queue, e.g. "100us,1ms,1ms,1ms": the interval is shared in equal '
+             'parts by the destinations behind the port. "0" leaves a level as '
+             'it is, "off" sends no feedback at that level (default: '
+             f'"{DEFAULT_FB_PORT_BUDGET}" in the "hybrid" mode, no budget in '
+             'the others; "0,0,0,0" for no budget)'
+    )
+
     args = parser.parse_args()
 
-    _, fb_en, cov_en, _ = UPDATE_MODES[args.update_mode]
+    probe_en, fb_en, cov_en, _ = UPDATE_MODES[args.update_mode]
+    if args.fb_port_budget is None and probe_en and fb_en:
+        args.fb_port_budget = parse_fb_port_budget(DEFAULT_FB_PORT_BUDGET)
     if fb_en and cov_en and args.t_fb > args.t_probe:
         # Otherwise a pair with traffic would look uncovered between two feedbacks
         parser.error("--t-fb must not exceed --t-probe in the hybrid mode")
@@ -389,7 +468,7 @@ if __name__ == "__main__":
 
     dst_ids, triggers = generate_all_commands(
         dst_path, network, dags, qlr_active, args.update_mode, args.alpha_shift,
-        args.t_fb, args.t_probe
+        args.t_fb, args.t_probe, args.fb_port_budget
     )
 
     print(f"Destination path: {dst_path}")
@@ -397,6 +476,8 @@ if __name__ == "__main__":
     if qlr_active:
         print(f"Update mode: {args.update_mode}, alpha shift: {args.alpha_shift}, "
               f"T_fb: {args.t_fb} ns, T_probe: {args.t_probe} ns")
+        if fb_en and args.fb_port_budget and any(args.fb_port_budget):
+            print(f"Feedback budget of a port per congestion level: {args.fb_port_budget}")
         print(f"Destination identifiers (node: id): {dst_ids}")
         for dst, dag in sorted(dags.items()):
             print(f"  destination {dst}: longest path {nx.dag_longest_path_length(dag)} hops")

@@ -22,6 +22,8 @@ const bit<8> QLR_FEEDBACK = 2;  /* residual cost sent back on a data packet */
 /* Q-table size: one column per port, one entry per destination identifier */
 #define N_COLS 8
 #define MAX_DST 256
+/* Congestion levels of an egress queue */
+#define N_LEVELS 4
 
 /* Metadata preserved in the clone that becomes a feedback */
 #define FB_FIELD_LIST 1

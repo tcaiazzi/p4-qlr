@@ -59,7 +59,8 @@ control IngressPipe(inout headers hdr,
     /*
      * QLR messages per port: probes and feedbacks sent and received, probes
      * not sent because a recent feedback covers the pair, feedbacks not sent
-     * because the previous one is too recent, messages discarded.
+     * because the previous one is too recent or the port takes none, feedbacks
+     * sent on a port whose queue is above the first level, messages discarded.
      */
     counter(N_COLS, CounterType.packets) cnt_probe_tx;
     counter(N_COLS, CounterType.packets) cnt_probe_rx;
@@ -67,6 +68,7 @@ control IngressPipe(inout headers hdr,
     counter(N_COLS, CounterType.packets) cnt_fb_tx;
     counter(N_COLS, CounterType.packets) cnt_fb_rx;
     counter(N_COLS, CounterType.packets) cnt_fb_suppressed;
+    counter(N_COLS, CounterType.packets) cnt_fb_tx_cong;
     counter(N_COLS, CounterType.packets) cnt_qlr_drop;
 
     action drop() {
@@ -215,6 +217,36 @@ control IngressPipe(inout headers hdr,
             enable_fb;
         }
         size = N_COLS;
+    }
+
+    /*
+     * What the port a feedback leaves from allows, given the congestion level
+     * of its queue: a longer time between two feedbacks of a pair, or no
+     * feedback at all. Without an entry the time is t_fb.
+     */
+    bit<8> fb_level = 0;
+    bit<48> fb_period = 0;
+    bool fb_blocked = false;
+    action set_fb_period(bit<48> period) {
+        fb_period = period;
+    }
+
+    action block_fb() {
+        fb_blocked = true;
+    }
+
+    table fb_limits {
+        key = {
+            standard_metadata.ingress_port: exact;
+            fb_level: exact;
+        }
+        actions = {
+            set_fb_period;
+            block_fb;
+            NoAction;
+        }
+        size = N_COLS * N_LEVELS;
+        default_action = NoAction;
     }
 
     apply {
@@ -371,20 +403,28 @@ control IngressPipe(inout headers hdr,
 
                 /*
                  * Tell the upstream switch the residual cost from here, at
-                 * most once every t_fb per destination.
+                 * most once every t_fb per destination, or less often if
+                 * the queue the feedback would join is congested.
                  */
                 if (cfg_fb_en == 1) {
                     if (fb_enable.apply().hit) {
+                        ig_qdepths.read(fb_level, (bit<32>) in_col);
+                        fb_period = cfg_t_fb;
+                        fb_limits.apply();
+
                         bit<32> ts_index = (bit<32>) in_col * MAX_DST + (bit<32>) dst_id;
                         bit<48> now = standard_metadata.ingress_global_timestamp;
                         bit<48> last;
                         fb_last_ts.read(last, ts_index);
-                        if (now - last >= cfg_t_fb) {
+                        if (!fb_blocked && now - last >= fb_period) {
                             fb_last_ts.write(ts_index, now);
                             meta.fb_dst = dst_id;
                             meta.fb_value = min_value;
                             clone_preserving_field_list(CloneType.I2E, fb_session, FB_FIELD_LIST);
                             cnt_fb_tx.count((bit<32>) in_col);
+                            if (fb_level > 1) {
+                                cnt_fb_tx_cong.count((bit<32>) in_col);
+                            }
                             log_msg("node {} feedback dst {} cost {} -> egress {}",
                                     {node_id, dst_id, min_value, standard_metadata.ingress_port});
                         } else {
