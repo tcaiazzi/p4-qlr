@@ -57,12 +57,13 @@ control IngressPipe(inout headers hdr,
     register<bit<48>>(N_COLS * MAX_DST) fb_last_ts;
 
     /*
-     * QLR messages per port: probes and feedbacks sent and received,
-     * feedbacks not sent because the previous one is too recent, messages
-     * discarded.
+     * QLR messages per port: probes and feedbacks sent and received, probes
+     * not sent because a recent feedback covers the pair, feedbacks not sent
+     * because the previous one is too recent, messages discarded.
      */
     counter(N_COLS, CounterType.packets) cnt_probe_tx;
     counter(N_COLS, CounterType.packets) cnt_probe_rx;
+    counter(N_COLS, CounterType.packets) cnt_probe_suppressed;
     counter(N_COLS, CounterType.packets) cnt_fb_tx;
     counter(N_COLS, CounterType.packets) cnt_fb_rx;
     counter(N_COLS, CounterType.packets) cnt_fb_suppressed;
@@ -75,26 +76,32 @@ control IngressPipe(inout headers hdr,
     /* Run-time configuration, set as the default action of qlr_config */
     bit<1> cfg_probe_en = 0;
     bit<1> cfg_fb_en = 0;
+    bit<1> cfg_cov_en = 0;
     bit<1> cfg_use_remote = 0;
     bit<8> cfg_alpha_shift = 0;
     bit<48> cfg_t_fb = 0;
+    bit<48> cfg_t_probe = 0;
     action set_config(bit<1> probe_en,
                       bit<1> fb_en,
+                      bit<1> cov_en,
                       bit<1> use_remote,
                       bit<8> alpha_shift,
-                      bit<48> t_fb) {
+                      bit<48> t_fb,
+                      bit<48> t_probe) {
         cfg_probe_en = probe_en;         /* answer triggers with probes */
         cfg_fb_en = fb_en;               /* send feedbacks on protected packets */
+        cfg_cov_en = cov_en;             /* no probe for a pair a recent feedback covers */
         cfg_use_remote = use_remote;     /* add the advertised cost to the local one */
         cfg_alpha_shift = alpha_shift;   /* learning rate alpha = 2^-alpha_shift */
         cfg_t_fb = t_fb;                 /* minimum time between two feedbacks, in ns */
+        cfg_t_probe = t_probe;           /* how long a feedback covers its pair, in ns */
     }
 
     table qlr_config {
         actions = {
             set_config;
         }
-        default_action = set_config(1, 0, 1, 0, 0);
+        default_action = set_config(1, 0, 0, 1, 0, 0, 0);
     }
 
     /* Protected packets get a destination identifier, the others a static next hop */
@@ -223,14 +230,32 @@ control IngressPipe(inout headers hdr,
 
         if (hdr.qlr.isValid()) {
             if (hdr.qlr.type == QLR_TRIGGER) {
+                bool covered = false;
                 if (cfg_probe_en == 1) {
                     if (probe_pairs.apply().hit) {
-                        is_trigger = true;
                         dst_id = hdr.qlr.dst;
+                        /*
+                         * The neighbor already has a fresh cost for this
+                         * destination if a feedback went to it less than
+                         * t_probe ago (0: no feedback sent yet).
+                         */
+                        if (cfg_cov_en == 1) {
+                            bit<32> out_col = (bit<32>) standard_metadata.egress_spec - 1;
+                            bit<48> last_fb;
+                            fb_last_ts.read(last_fb, out_col * MAX_DST + (bit<32>) dst_id);
+                            if (last_fb != 0 &&
+                                standard_metadata.ingress_global_timestamp - last_fb < cfg_t_probe) {
+                                covered = true;
+                                cnt_probe_suppressed.count(out_col);
+                            }
+                        }
+                        is_trigger = !covered;
                     }
                 }
                 if (!is_trigger) {
-                    cnt_qlr_drop.count((bit<32>) in_col);
+                    if (!covered) {
+                        cnt_qlr_drop.count((bit<32>) in_col);
+                    }
                     drop();
                 }
             } else {

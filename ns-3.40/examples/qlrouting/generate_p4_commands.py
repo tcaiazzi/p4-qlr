@@ -37,11 +37,12 @@ INITIAL_Q = 1
 PRIO_PORT = 1
 PRIO_ANY = 10
 
-# What each update mode sets in qlr_config: (probe_en, fb_en, use_remote)
+# What each update mode sets in qlr_config: (probe_en, fb_en, cov_en, use_remote)
 UPDATE_MODES = {
-    "probe": (1, 0, 1),      # periodic probes, local cost + advertised cost
-    "feedback": (0, 1, 1),   # feedbacks on protected packets only, no probes
-    "local": (1, 0, 0),      # periodic probes, advertised cost ignored
+    "probe": (1, 0, 0, 1),      # periodic probes, local cost + advertised cost
+    "feedback": (0, 1, 0, 1),   # feedbacks on protected packets only, no probes
+    "hybrid": (1, 1, 1, 1),     # feedbacks, probes only for the pairs they do not cover
+    "local": (1, 0, 0, 0),      # periodic probes, advertised cost ignored
 }
 
 TIME_UNITS_NS = {"ns": 1, "us": 10**3, "ms": 10**6, "s": 10**9}
@@ -135,7 +136,14 @@ def level_weight(level, hmax):
     return max(1, floor(level * floor(MAX_Q / hmax) / len(LEVELS)))
 
 
-def check_topology(network, dags):
+def check_topology(edges, network, dags):
+    links = set()
+    for src, dst in edges:
+        # The simulator creates one link per edge, the port numbers here assume
+        # one link per pair of nodes
+        if src == dst or (min(src, dst), max(src, dst)) in links:
+            raise ValueError(f"Link {src},{dst}: self-loops and parallel links are not supported")
+        links.add((min(src, dst), max(src, dst)))
     for node, neighbors in network.items():
         if neighbors and max(neighbors.values()) >= N_COLS:
             raise ValueError(
@@ -149,6 +157,14 @@ def check_topology(network, dags):
         for src, nxt in dag.edges:
             if nxt not in network[src]:
                 raise ValueError(f"DAG of destination {dst}: {src}-{nxt} is not a link")
+        hmax = nx.dag_longest_path_length(dag)
+        if hmax > MAX_Q:
+            raise ValueError(
+                f"DAG of destination {dst}: paths of {hmax} hops, at most {MAX_Q} are supported"
+            )
+        if hmax and MAX_Q // hmax < len(LEVELS):
+            print(f"WARNING: destination {dst} has paths of {hmax} hops, "
+                  "some congestion levels get the same cost")
 
 
 def classify_entry(action, subnet, proto, param, dst_port=None):
@@ -182,15 +198,15 @@ def generate_classify(node, network, graph, dst_ids, qlr_active):
     return cmds
 
 
-def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns):
+def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns, t_probe_ns):
     """
     QLR state of a switch. Returns the commands and the pairs
     (neighbor, destination identifier) the switch advertises with probes.
     """
-    probe_en, fb_en, use_remote = UPDATE_MODES[update_mode]
+    probe_en, fb_en, cov_en, use_remote = UPDATE_MODES[update_mode]
     cmds = [
         "table_set_default qlr_config set_config "
-        f"{probe_en} {fb_en} {use_remote} {alpha_shift} {t_fb_ns}"
+        f"{probe_en} {fb_en} {cov_en} {use_remote} {alpha_shift} {t_fb_ns} {t_probe_ns}"
     ]
     pairs = []
 
@@ -235,7 +251,9 @@ def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns
     return cmds, pairs
 
 
-def generate_all_commands(dst_path, network, dags, qlr_active, update_mode, alpha_shift, t_fb_ns):
+def generate_all_commands(
+    dst_path, network, dags, qlr_active, update_mode, alpha_shift, t_fb_ns, t_probe_ns
+):
     graph = nx.Graph()
     for node, neighbors in network.items():
         graph.add_edges_from((node, neighbor) for neighbor in neighbors)
@@ -248,7 +266,7 @@ def generate_all_commands(dst_path, network, dags, qlr_active, update_mode, alph
         cmds += generate_classify(node, network, graph, dst_ids, qlr_active)
         if qlr_active:
             qlr_cmds, pairs = generate_qlr(
-                node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns
+                node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns, t_probe_ns
             )
             cmds += qlr_cmds
             triggers += [(node, neighbor, dst_id) for neighbor, dst_id in pairs]
@@ -303,8 +321,9 @@ if __name__ == "__main__":
         default='probe',
         help='How Q-values are updated: "probe" adds the cost advertised by '
              'periodic probes to the local one, "feedback" the cost sent back '
-             'by the next hop on protected packets (no probes), "local" uses '
-             'the local cost only'
+             'by the next hop on protected packets (no probes), "hybrid" '
+             'uses feedbacks and sends probes only for the pairs without a '
+             'recent feedback, "local" uses the local cost only'
     )
 
     parser.add_argument(
@@ -317,6 +336,15 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
+        '--t-probe',
+        type=parse_time_ns,
+        default=parse_time_ns('5120us'),
+        help='Period of the probes, the same given to the simulator: in the '
+             '"hybrid" mode a feedback covers its pair for this long '
+             '(default 5120us)'
+    )
+
+    parser.add_argument(
         '--alpha-shift',
         type=int,
         choices=range(0, 8),
@@ -326,6 +354,11 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
+    _, fb_en, cov_en, _ = UPDATE_MODES[args.update_mode]
+    if fb_en and cov_en and args.t_fb > args.t_probe:
+        # Otherwise a pair with traffic would look uncovered between two feedbacks
+        parser.error("--t-fb must not exceed --t-probe in the hybrid mode")
+
     dst_path = os.path.abspath(args.dst_path)
     qlr_active = bool(args.qlr_active)
     os.makedirs(dst_path, exist_ok=True)
@@ -334,17 +367,21 @@ if __name__ == "__main__":
     network = edges_to_network(edges)
     host_vector = parse_host_vector(args.host_vector)
     dags = parse_dags(args.dags, network, host_vector)
-    check_topology(network, dags)
+    try:
+        check_topology(edges, network, dags)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     dst_ids, triggers = generate_all_commands(
-        dst_path, network, dags, qlr_active, args.update_mode, args.alpha_shift, args.t_fb
+        dst_path, network, dags, qlr_active, args.update_mode, args.alpha_shift,
+        args.t_fb, args.t_probe
     )
 
     print(f"Destination path: {dst_path}")
     print(f"QLR active: {qlr_active}")
     if qlr_active:
         print(f"Update mode: {args.update_mode}, alpha shift: {args.alpha_shift}, "
-              f"T_fb: {args.t_fb} ns")
+              f"T_fb: {args.t_fb} ns, T_probe: {args.t_probe} ns")
         print(f"Destination identifiers (node: id): {dst_ids}")
         for dst, dag in sorted(dags.items()):
             print(f"  destination {dst}: longest path {nx.dag_longest_path_length(dag)} hops")

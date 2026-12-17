@@ -847,6 +847,7 @@ dumpQlrCounters(NodeContainer switches,
 {
     static const std::vector<std::string> counters = {"cnt_probe_tx",
                                                       "cnt_probe_rx",
+                                                      "cnt_probe_suppressed",
                                                       "cnt_fb_tx",
                                                       "cnt_fb_rx",
                                                       "cnt_fb_suppressed",

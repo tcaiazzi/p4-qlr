@@ -25,7 +25,8 @@ QLR_MODE="${QLR_MODE:-global}"  # local or global
 HYSTERESIS="${HYSTERESIS:-1}"
 # How the Q-values are updated: "probe" uses the costs advertised by the
 # neighbors with periodic probes, "feedback" the costs sent back by the next
-# hop on protected packets, "local" only the queue levels of the node.
+# hop on protected packets, "hybrid" feedbacks plus probes for the pairs
+# without a recent feedback, "local" only the queue levels of the node.
 # QLR_MODE=local is the old name of UPDATE_MODE=local.
 if [ "$QLR_MODE" = "local" ]; then
     UPDATE_MODE="${UPDATE_MODE:-local}"
@@ -67,8 +68,8 @@ mkdir -p $result_path
 
 # Generate commands into the same topology-named dir that is passed to the
 # simulator (--p4-command above), so tables always match the running topology.
-echo "Generating P4 commands with command: python3 generate_p4_commands.py \"${commands_reldir}\" ${QLR_ACTIVE} --edges \"$EDGES\" --host-vector \"$HOSTS\" --dags \"$DAGS\" --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB"
-python3 generate_p4_commands.py "${commands_reldir}" ${QLR_ACTIVE} --edges $EDGES --host-vector $HOSTS --dags $DAGS --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB || exit 1
+echo "Generating P4 commands with command: python3 generate_p4_commands.py \"${commands_reldir}\" ${QLR_ACTIVE} --edges \"$EDGES\" --host-vector \"$HOSTS\" --dags \"$DAGS\" --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE"
+python3 generate_p4_commands.py "${commands_reldir}" ${QLR_ACTIVE} --edges $EDGES --host-vector $HOSTS --dags $DAGS --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE || exit 1
 
 (cd p4src && p4c -o ../qlr_build ./qlr.p4) || exit 1
 
