@@ -12,6 +12,7 @@
 #include "ns3/p4-switch-module.h"
 #include "ns3/point-to-point-module.h"
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -62,6 +63,151 @@ ParseTimeString(const std::string& timeStr)
     return ns3::MilliSeconds(value);
 }
 
+// Thresholds between the congestion levels as queueing delays. Empty: the
+// levels are the quarters of the queue limit
+static std::vector<Time> queueThresholds;
+
+// Congestion levels of the queues of a switch, by port index
+struct QueueLevelStats
+{
+    std::vector<uint64_t> changes;                       // changes of level
+    std::vector<std::array<int64_t, 5>> timeNs;          // time at each level
+    std::vector<int64_t> sinceNs;                        // when the current level began
+    std::vector<std::array<uint64_t, 3>> thresholdBytes; // delay thresholds in bytes
+};
+
+// By node id. The entries are created with the switches, each one is then
+// touched only by the events of its node
+static std::map<uint32_t, QueueLevelStats> queueLevelStats;
+
+void
+setQueueThresholds(std::string thresholds)
+{
+    queueThresholds.clear();
+    std::stringstream stream(thresholds);
+    std::string item;
+    while (std::getline(stream, item, ','))
+    {
+        queueThresholds.push_back(ParseTimeString(item));
+    }
+    if (queueThresholds.empty())
+    {
+        return;
+    }
+    if (queueThresholds.size() != 3 || queueThresholds[0] <= Seconds(0) ||
+        queueThresholds[0] >= queueThresholds[1] || queueThresholds[1] >= queueThresholds[2])
+    {
+        NS_FATAL_ERROR("Invalid queue thresholds '" << thresholds
+                                                    << "': expected three increasing delays");
+    }
+}
+
+static void
+initQueueLevelStats(Ptr<P4SwitchNetDevice> p4Device)
+{
+    Ptr<Node> node = p4Device->GetNode();
+    QueueLevelStats& stats = queueLevelStats[node->GetId()];
+    uint32_t nPorts = p4Device->GetNPorts();
+    stats.changes.assign(nPorts, 0);
+    stats.timeNs.assign(nPorts, {0, 0, 0, 0, 0});
+    stats.sinceNs.assign(nPorts, 0);
+    stats.thresholdBytes.assign(nPorts, {0, 0, 0});
+
+    for (uint32_t p = 0; p < nPorts && !queueThresholds.empty(); p++)
+    {
+        // The ports of the switch are the devices of the node, in the same order
+        DataRateValue rate;
+        node->GetDevice(p)->GetAttribute("DataRate", rate);
+        for (size_t i = 0; i < queueThresholds.size(); i++)
+        {
+            stats.thresholdBytes[p][i] = static_cast<uint64_t>(
+                rate.Get().GetBitRate() / 8.0 * queueThresholds[i].GetSeconds());
+        }
+    }
+}
+
+// Level of a queue with the thresholds given as delays: the one its occupancy
+// falls in, whatever the previous level was. With the hysteresis a threshold
+// is crossed 10% above it going up and 10% below it going down
+static uint64_t
+delayQueueLevel(const std::array<uint64_t, 3>& thresholds,
+                uint64_t egressBytes,
+                uint64_t prevColor,
+                bool hysteresisEnabled)
+{
+    uint64_t level = (prevColor >= 1 && prevColor <= 4) ? prevColor : 1;
+    while (level < 4)
+    {
+        uint64_t t = thresholds[level - 1];
+        if (egressBytes <= t + (hysteresisEnabled ? t / 10 : 0))
+        {
+            break;
+        }
+        level++;
+    }
+    while (level > 1)
+    {
+        uint64_t t = thresholds[level - 2];
+        if (egressBytes >= t - (hysteresisEnabled ? t / 10 : 0))
+        {
+            break;
+        }
+        level--;
+    }
+    return level;
+}
+
+void
+dumpQueueLevelStats(NodeContainer switches,
+                    const std::map<Ptr<Node>, Ptr<P4SwitchNetDevice>>& p4SwitchMap,
+                    std::string fileName)
+{
+    std::ofstream out(fileName);
+    out << "# switch port level_changes s_level1 s_level2 s_level3 s_level4 "
+           "threshold_bytes_2 threshold_bytes_3 threshold_bytes_4"
+        << std::endl;
+
+    int64_t now = Simulator::Now().GetNanoSeconds();
+    for (uint32_t i = 0; i < switches.GetN(); i++)
+    {
+        auto it = p4SwitchMap.find(switches.Get(i));
+        if (it == p4SwitchMap.end() || it->second->m_p4_pipeline == nullptr)
+        {
+            continue;
+        }
+        Ptr<P4SwitchNetDevice> p4Device = it->second;
+        auto statsIt = queueLevelStats.find(p4Device->GetNode()->GetId());
+        if (statsIt == queueLevelStats.end())
+        {
+            continue;
+        }
+        const QueueLevelStats& stats = statsIt->second;
+        uint64_t colorSlice = queueBufferSlice.at(p4Device->GetNode()->GetId()) / 4;
+
+        for (uint32_t p = 1; p < p4Device->GetNPorts(); p++)
+        {
+            std::array<int64_t, 5> timeNs = stats.timeNs[p];
+            uint64_t level = p4Device->m_mmu->colorEgress[p][0];
+            if (level >= 1 && level <= 4)
+            {
+                timeNs[level] += now - stats.sinceNs[p];
+            }
+            out << p4Device->GetName() << " " << p + 1 << " " << stats.changes[p];
+            for (uint32_t l = 1; l <= 4; l++)
+            {
+                out << " " << timeNs[l] / 1e9;
+            }
+            for (uint32_t t = 0; t < 3; t++)
+            {
+                out << " "
+                    << (queueThresholds.empty() ? colorSlice * (t + 1)
+                                                : stats.thresholdBytes[p][t]);
+            }
+            out << std::endl;
+        }
+    }
+}
+
 void
 updateQdepth(Ptr<P4SwitchNetDevice> p4Device, std::string colorUpdateInterval, bool hysteresisEnabled)
 {
@@ -90,7 +236,15 @@ updateQdepth(Ptr<P4SwitchNetDevice> p4Device, std::string colorUpdateInterval, b
 
             uint64_t hysteresis = hysteresisEnabled ? (colorSlice / 10) : 0;
 
-            if (prevColor == 1)
+            if (!queueThresholds.empty())
+            {
+                newColor = delayQueueLevel(
+                    queueLevelStats.at(p4Device->GetNode()->GetId()).thresholdBytes[p],
+                    egressBytes,
+                    prevColor,
+                    hysteresisEnabled);
+            }
+            else if (prevColor == 1)
             {
                 if (egressBytes > (t1 + hysteresis))
                 {
@@ -137,6 +291,15 @@ updateQdepth(Ptr<P4SwitchNetDevice> p4Device, std::string colorUpdateInterval, b
                                      << " Egress Bytes: " << egressBytes << " Color: " << newColor);
 
                 p4Device->m_mmu->colorEgress[p][0] = newColor;
+
+                QueueLevelStats& stats = queueLevelStats.at(p4Device->GetNode()->GetId());
+                int64_t now = Simulator::Now().GetNanoSeconds();
+                if (prevColor >= 1 && prevColor <= 4)
+                {
+                    stats.timeNs[p][prevColor] += now - stats.sinceNs[p];
+                    stats.changes[p]++;
+                }
+                stats.sinceNs[p] = now;
             }
 
             pline->register_write(0, "IngressPipe.ig_qdepths", p, bm::Data(newColor));
@@ -364,6 +527,7 @@ configureP4Switch(Ptr<Node> switchNode,
     p4Switch->m_mmu->SetEgressPool(64 * 1024 * 1024);
     p4Switch->m_mmu->node_id = p4Switch->GetNode()->GetId();
     computeQueueBufferSlice(p4Switch);
+    initQueueLevelStats(p4Switch);
 
     if (mode == "qlr")
     {
@@ -877,7 +1041,8 @@ dumpQlrCounters(NodeContainer switches,
                                                       "cnt_fb_rx",
                                                       "cnt_fb_suppressed",
                                                       "cnt_fb_tx_cong",
-                                                      "cnt_qlr_drop"};
+                                                      "cnt_qlr_drop",
+                                                      "cnt_path_change"};
 
     std::ofstream out(fileName);
     out << "# switch port counter packets" << std::endl;

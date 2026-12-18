@@ -60,6 +60,7 @@ main(int argc, char* argv[])
     std::string triggersFile = "";
     Time probePeriod = MicroSeconds(5120);
     bool hysteresisEnabled = true;
+    std::string queueThresholds = "";
     uint32_t threads = 0;
 
     float endTime;
@@ -95,6 +96,10 @@ main(int argc, char* argv[])
                  "Enable the P4 queue-depth color hysteresis band; disable to demonstrate route "
                  "flapping",
                  hysteresisEnabled);
+    cmd.AddValue("q-thresholds",
+                 "Thresholds between the congestion levels of a queue as queueing delays, e.g. "
+                 "5ms,20ms,80ms; by default the quarters of the queue limit",
+                 queueThresholds);
     cmd.AddValue("threads",
                  "Number of Unison threads (0 = sequential simulator)",
                  threads);
@@ -187,6 +192,8 @@ main(int argc, char* argv[])
     std::filesystem::create_directories(getPath(resultsPath, "qdepth"));
 
     std::map<Ptr<Node>, Ptr<P4SwitchNetDevice>> p4SwitchMap;
+
+    setQueueThresholds(queueThresholds);
 
     std::pair<NodeContainer, NodeContainer> nodes = createTopology(edges,
                                                                    hostVector,
@@ -315,6 +322,7 @@ main(int argc, char* argv[])
     if (mode == "qlr")
     {
         dumpQlrCounters(switches, p4SwitchMap, getPath(resultsPath, "qlr_counters.txt"));
+        dumpQueueLevelStats(switches, p4SwitchMap, getPath(resultsPath, "qdepth_levels.txt"));
     }
 
     ctrl->Stop();

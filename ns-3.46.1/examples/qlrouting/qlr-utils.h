@@ -19,6 +19,21 @@ void updateQdepth(Ptr<P4SwitchNetDevice> p4Device,
                   std::string colorUpdateInterval = "200ns",
                   bool hysteresisEnabled = true);
 
+/**
+ * Set the thresholds between the congestion levels of a queue as queueing
+ * delays, e.g. "5ms,20ms,80ms". With an empty string the thresholds stay at
+ * one, two and three quarters of the queue limit.
+ */
+void setQueueThresholds(std::string thresholds);
+
+/**
+ * Write, for every switch port, how many times the congestion level of its
+ * queue changed and the time spent at each level.
+ */
+void dumpQueueLevelStats(NodeContainer switches,
+                         const std::map<Ptr<Node>, Ptr<P4SwitchNetDevice>>& p4SwitchMap,
+                         std::string fileName);
+
 void traceQdepthUpdate(Ptr<P4SwitchNetDevice> p4Device, Ptr<OutputStreamWrapper> qdepthFile);
 
 void traceQdepth(Ptr<P4SwitchNetDevice> p4Device, std::string fileName);

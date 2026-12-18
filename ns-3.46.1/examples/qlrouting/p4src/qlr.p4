@@ -55,12 +55,19 @@ control IngressPipe(inout headers hdr,
      * nanoseconds. Index: column of the port * MAX_DST + destination.
      */
     register<bit<48>>(N_COLS * MAX_DST) fb_last_ts;
+    /*
+     * Column the last data packet toward each destination left from, plus
+     * one (0: no packet yet). Only read to count the changes of next hop.
+     */
+    register<bit<8>>(MAX_DST) last_col;
 
     /*
      * QLR messages per port: probes and feedbacks sent and received, probes
      * not sent because a recent feedback covers the pair, feedbacks not sent
      * because the previous one is too recent or the port takes none, feedbacks
      * sent on a port whose queue is above the first level, messages discarded.
+     * cnt_path_change counts, on the new port, the data packets that leave
+     * from a different port than the previous one toward the same destination.
      */
     counter(N_COLS, CounterType.packets) cnt_probe_tx;
     counter(N_COLS, CounterType.packets) cnt_probe_rx;
@@ -70,6 +77,7 @@ control IngressPipe(inout headers hdr,
     counter(N_COLS, CounterType.packets) cnt_fb_suppressed;
     counter(N_COLS, CounterType.packets) cnt_fb_tx_cong;
     counter(N_COLS, CounterType.packets) cnt_qlr_drop;
+    counter(N_COLS, CounterType.packets) cnt_path_change;
 
     action drop() {
         mark_to_drop(standard_metadata);
@@ -396,6 +404,16 @@ control IngressPipe(inout headers hdr,
                     standard_metadata.egress_spec = local_port;
                 } else {
                     standard_metadata.egress_spec = (bit<9>) min_index + 1;
+
+                    /* Measurement only: changes of next hop toward dst_id */
+                    bit<8> prev_col;
+                    last_col.read(prev_col, (bit<32>) dst_id);
+                    if (prev_col != min_index + 1) {
+                        if (prev_col != 0) {
+                            cnt_path_change.count((bit<32>) min_index);
+                        }
+                        last_col.write((bit<32>) dst_id, min_index + 1);
+                    }
                 }
                 hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
                 log_msg("node {} forward dst {} col {} cost {} -> egress {}",

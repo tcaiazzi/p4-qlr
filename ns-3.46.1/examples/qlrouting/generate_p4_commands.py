@@ -32,6 +32,12 @@ MAX_DST = 256       # entries of each Q-table column in qlr.p4
 MAX_Q = 255         # largest Q-value (8 bits)
 LEVELS = [1, 2, 3, 4]
 
+# Custom cost of each congestion level (None: the formula of level_weight) and
+# how it is used: "absolute" as given, for every destination; "budget" scaled
+# so that the highest level costs floor(MAX_Q / hmax), as in the formula
+LEVEL_WEIGHTS = None
+LEVEL_WEIGHTS_MODE = "absolute"
+
 # Priorities of the classify table (ternary match): lower wins
 PRIO_PORT = 1
 PRIO_ANY = 10
@@ -155,9 +161,36 @@ def level_weight(level, hmax):
     whose DAG has paths of at most hmax hops. Even with every queue of the
     longest path at the highest level, the path cost fits in a Q-value.
     """
+    if LEVEL_WEIGHTS is not None:
+        weight = LEVEL_WEIGHTS[level - 1]
+        if level > 1 and LEVEL_WEIGHTS_MODE == "budget":
+            scaled = Fraction(weight * floor(MAX_Q / hmax), LEVEL_WEIGHTS[-1])
+            weight = max(1, floor(scaled + Fraction(1, 2)))
+        return weight
     if level == 1:
         return 1
     return max(1, floor(level * floor(MAX_Q / hmax) / len(LEVELS)))
+
+
+def parse_level_weights(text):
+    """
+    Parse the cost of each congestion level, e.g. "1,5,20,80". The first level
+    costs 1, as a hop of an idle network does in the initial Q-values.
+    """
+    try:
+        weights = [int(value) for value in text.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid weights '{text}': expected integers")
+    if len(weights) != len(LEVELS):
+        raise argparse.ArgumentTypeError(
+            f"invalid weights '{text}': expected {len(LEVELS)} values, one per level"
+        )
+    if weights[0] != 1 or weights != sorted(weights) or weights[-1] > MAX_Q:
+        raise argparse.ArgumentTypeError(
+            f"invalid weights '{text}': expected 1 for the first level, then "
+            f"non-decreasing values up to {MAX_Q}"
+        )
+    return weights
 
 
 def idle_costs(dag, dst):
@@ -323,7 +356,10 @@ def generate_qlr(node, network, dags, dst_ids, update_mode, alpha_shift, t_fb_ns
 
         for level in LEVELS:
             weight = level_weight(level, hmax)
-            assert hmax * weight <= MAX_Q
+            # Absolute custom weights may saturate the cost of a path
+            assert hmax * weight <= MAX_Q or (
+                LEVEL_WEIGHTS is not None and LEVEL_WEIGHTS_MODE == "absolute"
+            )
             cmds.append(f"table_add weights set_weight {level} {dst_id} => {weight}")
 
     return cmds, pairs
@@ -444,7 +480,28 @@ if __name__ == "__main__":
              'the others; "0,0,0,0" for no budget)'
     )
 
+    parser.add_argument(
+        '--level-weights',
+        type=parse_level_weights,
+        default=None,
+        help='Cost of each congestion level of a queue, e.g. "1,5,20,80" '
+             '(default: 1, then level * floor(255 / hmax) / 4 for a destination '
+             'with paths of at most hmax hops)'
+    )
+
+    parser.add_argument(
+        '--level-weights-mode',
+        choices=['absolute', 'budget'],
+        default='absolute',
+        help='With --level-weights: "absolute" uses the costs as given, and the '
+             'cost of a path may saturate at 255; "budget" scales them so that '
+             'the highest level costs floor(255 / hmax) (default absolute)'
+    )
+
     args = parser.parse_args()
+
+    LEVEL_WEIGHTS = args.level_weights
+    LEVEL_WEIGHTS_MODE = args.level_weights_mode
 
     probe_en, fb_en, cov_en, _ = UPDATE_MODES[args.update_mode]
     if args.fb_port_budget is None and probe_en and fb_en:
@@ -479,6 +536,15 @@ if __name__ == "__main__":
         if fb_en and args.fb_port_budget and any(args.fb_port_budget):
             print(f"Feedback budget of a port per congestion level: {args.fb_port_budget}")
         print(f"Destination identifiers (node: id): {dst_ids}")
+        if LEVEL_WEIGHTS is not None:
+            print(f"Level weights: {LEVEL_WEIGHTS} ({LEVEL_WEIGHTS_MODE})")
         for dst, dag in sorted(dags.items()):
-            print(f"  destination {dst}: longest path {nx.dag_longest_path_length(dag)} hops")
+            hmax = nx.dag_longest_path_length(dag)
+            line = f"  destination {dst}: longest path {hmax} hops"
+            if LEVEL_WEIGHTS is not None and hmax:
+                weights = [level_weight(level, hmax) for level in LEVELS]
+                line += f", level weights {weights}"
+                if hmax * weights[-1] > MAX_Q:
+                    line += " (the cost of a path can saturate)"
+            print(line)
         print(f"Pairs (node, neighbor, destination) advertised with probes: {len(triggers)}")

@@ -42,6 +42,14 @@ ALPHA_SHIFT="${ALPHA_SHIFT:-0}"   # learning rate 2^-ALPHA_SHIFT
 # the hybrid mode is "0,off,off,off" (no feedback into a congested queue);
 # "0,0,0,0": no budget
 FB_PORT_BUDGET="${FB_PORT_BUDGET:-}"
+# Thresholds between the congestion levels of a queue as queueing delays, e.g.
+# "5ms,20ms,80ms". Empty: one, two and three quarters of the queue limit
+Q_THRESHOLDS="${Q_THRESHOLDS:-}"
+# Cost of each congestion level, e.g. "1,5,20,80", and how it is used:
+# "absolute" as given, "budget" scaled so that the highest level costs
+# floor(255 / hmax). Empty: the default of generate_p4_commands.py
+Q_WEIGHTS="${Q_WEIGHTS:-}"
+Q_WEIGHTS_MODE="${Q_WEIGHTS_MODE:-absolute}"
 
 # Commands live in a topology-named directory (defaults to "<N>_nodes" for
 # standalone/microbenchmark runs). The commands are both GENERATED here and
@@ -53,6 +61,9 @@ experiment_params="--host-bw=$HOST_BW --switch-bw=$SWITCH_BW --edges=$EDGES --ho
 experiment_params+=" --p4-command=examples/qlrouting/${commands_reldir}"
 experiment_params+=" --t-probe=$T_PROBE"
 experiment_params+=" --threads=$THREADS"
+if [ -n "$Q_THRESHOLDS" ]; then
+    experiment_params+=" --q-thresholds=$Q_THRESHOLDS"
+fi
 
 if [ "$DUMP_TRAFFIC" = "1" ]; then
     experiment_params+=" --dump-traffic"
@@ -75,8 +86,8 @@ mkdir -p $result_path
 
 # Generate commands into the same topology-named dir that is passed to the
 # simulator (--p4-command above), so tables always match the running topology.
-echo "Generating P4 commands with command: python3 generate_p4_commands.py \"${commands_reldir}\" ${QLR_ACTIVE} --edges \"$EDGES\" --host-vector \"$HOSTS\" --dags \"$DAGS\" --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE ${FB_PORT_BUDGET:+--fb-port-budget $FB_PORT_BUDGET}"
-python3 generate_p4_commands.py "${commands_reldir}" ${QLR_ACTIVE} --edges $EDGES --host-vector $HOSTS --dags $DAGS --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE ${FB_PORT_BUDGET:+--fb-port-budget $FB_PORT_BUDGET} || exit 1
+echo "Generating P4 commands with command: python3 generate_p4_commands.py \"${commands_reldir}\" ${QLR_ACTIVE} --edges \"$EDGES\" --host-vector \"$HOSTS\" --dags \"$DAGS\" --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE ${FB_PORT_BUDGET:+--fb-port-budget $FB_PORT_BUDGET} ${Q_WEIGHTS:+--level-weights $Q_WEIGHTS --level-weights-mode $Q_WEIGHTS_MODE}"
+python3 generate_p4_commands.py "${commands_reldir}" ${QLR_ACTIVE} --edges $EDGES --host-vector $HOSTS --dags $DAGS --update-mode $UPDATE_MODE --alpha-shift $ALPHA_SHIFT --t-fb $T_FB --t-probe $T_PROBE ${FB_PORT_BUDGET:+--fb-port-budget $FB_PORT_BUDGET} ${Q_WEIGHTS:+--level-weights $Q_WEIGHTS --level-weights-mode $Q_WEIGHTS_MODE} || exit 1
 
 (cd p4src && p4c -o ../qlr_build ./qlr.p4) || exit 1
 
