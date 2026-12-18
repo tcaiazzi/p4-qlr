@@ -67,6 +67,10 @@ run_probe="${RUN_PROBE:-0}"
 run_feedback="${RUN_FEEDBACK:-0}"
 run_qlr_alpha3="${RUN_QLR_ALPHA3:-0}"
 run_qlr_nolimit="${RUN_QLR_NOLIMIT:-0}"
+# Appended to the results subdirectory of every experiment type, as in
+# "qlr_c1": keeps runs with other settings (e.g. Q_THRESHOLDS, Q_WEIGHTS,
+# which run_experiment.sh reads from the environment) apart from the others
+variant_suffix="${VARIANT_SUFFIX:-}"
 
 # Experiment types, in the order they run:
 #   results subdirectory | QLR_ACTIVE | enabled | settings for run_experiment.sh
@@ -96,7 +100,7 @@ IFS=',' read -r -a sweep_protected_flow_counts <<< "$sweep_protected_flow_counts
 # Runs one experiment type on the current workload and moves its results to
 # results/<results_dir>/<name>/0, replacing the ones of a previous run.
 run_variant() {
-    local name="$1" qlr_active="$2"
+    local name="$1${variant_suffix:+_$variant_suffix}" qlr_active="$2"
     shift 2
 
     env QLR_ACTIVE="$qlr_active" \

@@ -4,7 +4,8 @@
 For each topology: deadline-miss rate of the protected packets per system and
 SLO (same computation as paper_plot.plot_deadline_miss_bar_all_experiments:
 one rate per workload, then mean and std across workloads), the comparison
-workload by workload of one system against the others, the QLR messages from
+workload by workload of one system against the others, the undelivered
+packets, the changes of next hop and of queue level, the QLR messages from
 qlr_counters.txt and the checks on every run.
 
 Reads results/<topology>_<cc>_use_case_*/<system>/0, where run-use-case.sh
@@ -12,6 +13,10 @@ writes them. Run it in the container (paper_plot needs matplotlib):
 
     python3 use_case_table.py --topologies abilene --profiles burst-3 \\
         --seeds 1234,1312,7262 --protected 5,50
+
+--systems picks the results subdirectories to compare and their labels, e.g.
+"baseline=Static,qlr=QLR,qlr_c1=QLR 5/20/80 ms" (default: the systems of
+plot_use_case.py that have results).
 """
 import argparse
 import os
@@ -46,6 +51,8 @@ def parse_args():
     parser.add_argument("--protected", type=csv_list, default=[], help="protected flow counts (default: all)")
     parser.add_argument("--link-selection", default="selwaypoint-random")
     parser.add_argument("--slo", type=lambda v: [int(x) for x in csv_list(v)], default=[10, 20, 50, 150])
+    parser.add_argument("--systems", default="",
+                        help="results subdirectories and labels, as dir=Label,dir=Label")
     parser.add_argument("--reference", default="qlr", help="system compared with the others")
     parser.add_argument("--tie", type=float, default=0.1,
                         help="two miss rates closer than this many percentage points are a tie")
@@ -126,6 +133,22 @@ def read_counters(path):
     return totals
 
 
+def read_queue_levels(path):
+    """Changes of level of all the queues, and port-seconds above the first level."""
+    if not os.path.isfile(path):
+        return None
+    changes = 0
+    congested = 0.0
+    with open(path) as f:
+        for line in f:
+            parts = line.split()
+            if line.startswith("#") or len(parts) < 7:
+                continue
+            changes += int(parts[2])
+            congested += sum(float(v) for v in parts[4:7])
+    return {"changes": changes, "congested_s": congested}
+
+
 def load_run(run_dir, slos):
     """Everything the tables need from one run, or None if it has no results."""
     flow_monitor = os.path.join(run_dir, "flow_monitor.xml")
@@ -142,6 +165,7 @@ def load_run(run_dir, slos):
     run["flows"] = protected_flow_stats(flow_monitor)
     if run["flows"]["flows_without_rx"]:
         run["issues"].append(f"{run['flows']['flows_without_rx']} protected flows received nothing")
+    run["levels"] = read_queue_levels(os.path.join(run_dir, "qdepth_levels.txt"))
     run["counters"] = read_counters(os.path.join(run_dir, "qlr_counters.txt"))
     if run["counters"] and run["counters"].get("cnt_qlr_drop", 0):
         run["issues"].append(f"cnt_qlr_drop = {run['counters']['cnt_qlr_drop']}")
@@ -173,7 +197,10 @@ def report(args, topology):
     if not experiments:
         print("No results found.\n")
         return
-    systems = [(sub, label) for enabled, label, _c, _s, _h, sub in SYSTEMS if enabled]
+    if args.systems:
+        systems = [tuple(item.split("=", 1)) for item in args.systems.split(",")]
+    else:
+        systems = [(sub, label) for enabled, label, _c, _s, _h, sub in SYSTEMS if enabled]
     labels = dict(systems)
     runs = {}  # (experiment name, system) -> run
     for experiment in experiments:
@@ -238,6 +265,38 @@ def report(args, topology):
                 row.append("—" if value is None else f"{value:.2f}")
             rows.append(row)
         table(["Workload"] + [labels[sub] for sub in present], rows)
+
+    # 3b. what the miss rate does not show
+    print("### Undelivered packets, next hop changes and queue levels per run, mean over the workloads\n")
+    rows = []
+    for sub in present:
+        group = [runs[(e["name"], sub)] for e in experiments if (e["name"], sub) in runs]
+        undelivered = [(r["flows"]["tx_packets"] - r["flows"]["rx_packets"]) / r["flows"]["tx_packets"] * 100
+                       for r in group if r["flows"]["tx_packets"]]
+        adjusted = []
+        for slo in (args.slo[0], args.slo[-1]):
+            values = []
+            for r in group:
+                if r["miss"] is None or not r["flows"]["tx_packets"]:
+                    continue
+                tx, rx = r["flows"]["tx_packets"], r["flows"]["rx_packets"]
+                values.append((r["miss"][slo] / 100 * rx + tx - rx) / tx * 100)
+            adjusted.append(f"{np.mean(values):.1f}" if values else "—")
+        changes = [r["counters"]["cnt_path_change"] for r in group
+                   if r["counters"] and "cnt_path_change" in r["counters"]]
+        levels = [r["levels"] for r in group if r["levels"]]
+        rows.append([
+            labels[sub], len(group),
+            f"{np.mean(undelivered):.2f}%" if undelivered else "—",
+            adjusted[0], adjusted[1],
+            f"{np.mean(changes):.0f}" if changes else "—",
+            f"{np.mean([l['changes'] for l in levels]):.0f}" if levels else "—",
+            f"{np.mean([l['congested_s'] for l in levels]):.2f}" if levels else "—",
+        ])
+    table(["System", "Runs", "Protected packets sent and not delivered",
+           f"Late or undelivered / sent [%], SLO {args.slo[0]} ms",
+           f"Late or undelivered / sent [%], SLO {args.slo[-1]} ms",
+           "Next hop changes", "Queue level changes", "Port-seconds above level 1"], rows)
 
     # 4. QLR messages, averaged over the workloads with the same number of protected flows
     print("### QLR messages per run, mean over the workloads with the same protected flows\n")
