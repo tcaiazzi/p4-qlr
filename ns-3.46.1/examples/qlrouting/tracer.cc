@@ -23,6 +23,7 @@
 #include "ns3/network-module.h"
 #include "ns3/p4-switch-module.h"
 
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -30,6 +31,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
 
 #include "tracer.h"
 #include "utils.h"
@@ -296,6 +298,7 @@ ipgRxTrace(std::string context, Ptr<const Packet> p, const Address& from)
     }
 
     lastTs[src] = now;
+    recordGoodput(context, src, p->GetSize());
 }
 
 void
@@ -311,4 +314,243 @@ startIpgTrace(Ptr<Application> sinkApp, std::string fileName, std::string contex
 
     NS_LOG_DEBUG("Connecting to " << context << " sink for IPG tracking, saving to " << fileName);
     sinkApp->TraceConnect("Rx", context, MakeCallback(&ipgRxTrace));
+}
+
+/* Reordering of the protected packets, measured at the receiving host.
+ *
+ * The IPv4 identification of ns-3 grows by one for every packet a host sends
+ * to a destination with a given protocol, retransmissions included, so it
+ * gives the order in which the packets of a flow were sent. A packet is
+ * reordered when it arrives after a packet of its flow that was sent later
+ * (RFC 4737). Its extent is the number of those packets, its lateness the time
+ * since the first of them arrived. */
+namespace
+{
+
+// Arrivals remembered per flow: the extent and the lateness of a packet look
+// no farther back than this. Half the range of the 16-bit identification.
+const std::size_t REORDER_WINDOW = 16384;
+const uint32_t REORDER_DUPTHRESH = 3;    //!< Extent that triggers a TCP fast retransmit.
+
+struct ReorderArrival
+{
+    uint16_t id;
+    int64_t ts;
+};
+
+struct ReorderFlow
+{
+    bool started{false};
+    uint16_t maxId{0};
+    uint64_t packets{0};
+    uint64_t bytes{0};
+    uint64_t reordered{0};
+    uint64_t reorderedDupThresh{0};
+    uint64_t extentSum{0};
+    uint32_t extentMax{0};
+    int64_t lateSumNs{0};
+    int64_t lateMaxNs{0};
+    std::deque<ReorderArrival> window;
+};
+
+// Source address and port, destination address and port, protocol.
+typedef std::tuple<uint32_t, uint16_t, uint32_t, uint16_t, uint8_t> ReorderKey;
+
+struct ReorderHost
+{
+    std::string name;
+    uint16_t dstPort{0};
+    std::map<ReorderKey, ReorderFlow> flows;
+};
+
+std::map<uint32_t, ReorderHost> reorderHosts;
+
+struct GoodputFlow
+{
+    uint64_t bytes{0};
+    int64_t firstNs{0};
+    int64_t lastNs{0};
+};
+
+std::map<std::string, std::map<std::string, GoodputFlow>> ctx2goodput;
+
+} // namespace
+
+void
+reorderIpRx(std::string context, Ptr<const Packet> p, Ptr<Ipv4> ipv4, uint32_t interface)
+{
+    auto hostIt = reorderHosts.find(GetNodeIdFromContext(context));
+    if (hostIt == reorderHosts.end())
+    {
+        return;
+    }
+    ReorderHost& host = hostIt->second;
+
+    Ptr<Packet> packet = p->Copy();
+    Ipv4Header ip;
+    if (packet->RemoveHeader(ip) == 0 || ip.GetFragmentOffset() != 0)
+    {
+        return;
+    }
+
+    uint16_t srcPort = 0;
+    uint16_t dstPort = 0;
+    if (ip.GetProtocol() == 6)
+    {
+        TcpHeader tcp;
+        if (packet->RemoveHeader(tcp) == 0)
+        {
+            return;
+        }
+        srcPort = tcp.GetSourcePort();
+        dstPort = tcp.GetDestinationPort();
+    }
+    else if (ip.GetProtocol() == 17)
+    {
+        UdpHeader udp;
+        if (packet->RemoveHeader(udp) == 0)
+        {
+            return;
+        }
+        srcPort = udp.GetSourcePort();
+        dstPort = udp.GetDestinationPort();
+    }
+    else
+    {
+        return;
+    }
+
+    // Only the data packets of the protected flows: no pure ACKs.
+    if (dstPort != host.dstPort || packet->GetSize() == 0)
+    {
+        return;
+    }
+
+    ReorderKey key(ip.GetSource().Get(),
+                   srcPort,
+                   ip.GetDestination().Get(),
+                   dstPort,
+                   ip.GetProtocol());
+    ReorderFlow& flow = host.flows[key];
+    const uint16_t id = ip.GetIdentification();
+    const int64_t now = Simulator::Now().GetNanoSeconds();
+
+    flow.packets++;
+    flow.bytes += packet->GetSize();
+
+    if (!flow.started)
+    {
+        flow.started = true;
+        flow.maxId = id;
+    }
+    else
+    {
+        // Serial number arithmetic: the identification wraps at 16 bits.
+        const int16_t ahead = static_cast<int16_t>(id - flow.maxId);
+        if (ahead > 0)
+        {
+            flow.maxId = id;
+        }
+        else if (ahead < 0)
+        {
+            uint32_t extent = 0;
+            int64_t firstTs = now;
+            for (const ReorderArrival& arrival : flow.window)
+            {
+                if (static_cast<int16_t>(arrival.id - id) > 0)
+                {
+                    if (extent == 0)
+                    {
+                        firstTs = arrival.ts;
+                    }
+                    extent++;
+                }
+            }
+            const int64_t late = now - firstTs;
+            flow.reordered++;
+            if (extent >= REORDER_DUPTHRESH)
+            {
+                flow.reorderedDupThresh++;
+            }
+            flow.extentSum += extent;
+            flow.extentMax = std::max(flow.extentMax, extent);
+            flow.lateSumNs += late;
+            flow.lateMaxNs = std::max(flow.lateMaxNs, late);
+        }
+    }
+
+    flow.window.push_back({id, now});
+    if (flow.window.size() > REORDER_WINDOW)
+    {
+        flow.window.pop_front();
+    }
+}
+
+void
+startReorderTrace(Ptr<Node> host, uint16_t dstPort)
+{
+    ReorderHost& state = reorderHosts[host->GetId()];
+    state.name = Names::FindName(host);
+    state.dstPort = dstPort;
+
+    std::string nsString =
+        "/NodeList/" + std::to_string(host->GetId()) + "/$ns3::Ipv4L3Protocol/Rx";
+    NS_LOG_DEBUG("Connecting to " << nsString << " for reordering tracking");
+    Config::Connect(nsString, MakeCallback(&reorderIpRx));
+}
+
+void
+dumpReordering(std::string fileName)
+{
+    std::ofstream out(fileName);
+    out << "# host src sport dst dport proto packets bytes reordered reordered_ge"
+        << REORDER_DUPTHRESH << " extent_sum extent_max late_sum_ms late_max_ms\n";
+    for (const auto& hostEntry : reorderHosts)
+    {
+        const ReorderHost& host = hostEntry.second;
+        for (const auto& flowEntry : host.flows)
+        {
+            const ReorderKey& key = flowEntry.first;
+            const ReorderFlow& flow = flowEntry.second;
+            out << host.name << " " << Ipv4Address(std::get<0>(key)) << " " << std::get<1>(key)
+                << " " << Ipv4Address(std::get<2>(key)) << " " << std::get<3>(key) << " "
+                << (std::get<4>(key) == 6 ? "tcp" : "udp") << " " << flow.packets << " "
+                << flow.bytes << " " << flow.reordered << " " << flow.reorderedDupThresh << " "
+                << flow.extentSum << " " << flow.extentMax << " " << std::fixed
+                << std::setprecision(6) << flow.lateSumNs * 1e-6 << " " << flow.lateMaxNs * 1e-6
+                << "\n";
+        }
+    }
+}
+
+/* Bytes delivered in order to the receiving application by each source: the
+ * goodput of the protected flows. */
+void
+recordGoodput(const std::string& context, const std::string& src, uint32_t bytes)
+{
+    GoodputFlow& flow = ctx2goodput[context][src];
+    const int64_t now = Simulator::Now().GetNanoSeconds();
+    if (flow.bytes == 0)
+    {
+        flow.firstNs = now;
+    }
+    flow.bytes += bytes;
+    flow.lastNs = now;
+}
+
+void
+dumpGoodput(std::string fileName)
+{
+    std::ofstream out(fileName);
+    out << "# host src bytes first_s last_s\n";
+    for (const auto& hostEntry : ctx2goodput)
+    {
+        for (const auto& flowEntry : hostEntry.second)
+        {
+            const GoodputFlow& flow = flowEntry.second;
+            out << hostEntry.first << " " << flowEntry.first << " " << flow.bytes << " "
+                << std::fixed << std::setprecision(6) << flow.firstNs * 1e-9 << " "
+                << flow.lastNs * 1e-9 << "\n";
+        }
+    }
 }

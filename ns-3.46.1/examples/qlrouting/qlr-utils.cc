@@ -878,6 +878,7 @@ generateWorkloadFromFile(NodeContainer hosts,
             ApplicationContainer hostUdpReceiverApp = createSinkUdpApplication(qlrPort, host);
             hostUdpReceiverApp.Start(Seconds(0.0));
             startIpgTrace(hostUdpReceiverApp.Get(0), ipgPath, Names::FindName(host));
+            startReorderTrace(host, qlrPort);
         }
         ApplicationContainer defaultHostReceiverApp = createSinkUdpApplication(defaultPort, host);
         defaultHostReceiverApp.Start(Seconds(0.0));

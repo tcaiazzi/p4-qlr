@@ -88,6 +88,47 @@ def retransmissions(run_dir):
     return total
 
 
+def reordering(run_dir):
+    """Protected packets received, reordered, reordered by at least three
+    positions (enough for a TCP fast retransmit), and the largest extent and
+    lateness in ms of a reordered packet; None for runs without the tracer."""
+    path = os.path.join(run_dir, "reordering.txt")
+    if not os.path.isfile(path):
+        return None
+    packets = reordered = dupthresh = extent_max = 0
+    late_max = 0.0
+    with open(path) as f:
+        for line in f:
+            parts = line.split()
+            if line.startswith("#") or len(parts) < 14:
+                continue
+            packets += int(parts[6])
+            reordered += int(parts[8])
+            dupthresh += int(parts[9])
+            extent_max = max(extent_max, int(parts[11]))
+            late_max = max(late_max, float(parts[13]))
+    return {"packets": packets, "reordered": reordered, "dupthresh": dupthresh,
+            "extent_max": extent_max, "late_max_ms": late_max}
+
+
+def goodput(run_dir):
+    """Mbit/s delivered in order to the application by the protected source
+    with most bytes, from its first to its last byte; None without the tracer."""
+    path = os.path.join(run_dir, "goodput.txt")
+    if not os.path.isfile(path):
+        return None
+    best = None
+    with open(path) as f:
+        for line in f:
+            parts = line.split()
+            if line.startswith("#") or len(parts) < 5:
+                continue
+            size, first, last = int(parts[2]), float(parts[3]), float(parts[4])
+            if best is None or size > best[0]:
+                best = (size, size * 8 / (last - first) / 1e6 if last > first else 0.0)
+    return best[1] if best else None
+
+
 def run_dir(root, tag, scenario, variant):
     _label, reference, suffix = SCENARIOS[scenario]
     name = reference if tag == "t0" else f"thresholds_{tag}_{scenario}_{suffix}"
@@ -103,7 +144,8 @@ def main():
     args = parser.parse_args()
 
     header = ["Scenario", "System", "Setting", "Throughput [Mbit/s]", "Mean delay [ms]",
-              "Retransmissions", "Next hop changes", "Queue level changes",
+              "Goodput [Mbit/s]", "Retransmissions", "Reordered packets",
+              "Reordered by 3 or more", "Next hop changes", "Queue level changes",
               "Longest time above level 1 [s]", "QLR messages lost", "Check"]
     print("| " + " | ".join(header) + " |")
     print("|" + "---|" * len(header))
@@ -117,6 +159,8 @@ def main():
                 flow = protected_flow(flow_monitor)
                 cnt = counters(os.path.join(directory, "qlr_counters.txt"))
                 levels = queue_levels(os.path.join(directory, "qdepth_levels.txt"))
+                reorder = reordering(directory)
+                good = goodput(directory)
                 sent = cnt.get("cnt_probe_tx", 0) + cnt.get("cnt_fb_tx", 0)
                 lost = sent - cnt.get("cnt_probe_rx", 0) - cnt.get("cnt_fb_rx", 0)
                 issues = []
@@ -128,7 +172,11 @@ def main():
                 row = [
                     SCENARIOS[scenario][0], VARIANT_LABELS.get(variant, variant), tag,
                     f"{flow['throughput']:.1f}", f"{flow['delay_ms']:.1f}",
+                    f"{good:.1f}" if good is not None else "—",
                     retransmissions(directory),
+                    (f"{reorder['reordered']} ({reorder['reordered'] / max(reorder['packets'], 1) * 100:.2f}%)"
+                     if reorder else "—"),
+                    reorder["dupthresh"] if reorder else "—",
                     cnt.get("cnt_path_change", "—"),
                     levels[0] if levels else "—",
                     f"{levels[1]:.2f}" if levels else "—",

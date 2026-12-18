@@ -318,6 +318,8 @@ main(int argc, char* argv[])
         std::cout << "No UDP flows detected." << std::endl;
 
     flowMon->SerializeToXmlFile(getPath(resultsPath, "flow_monitor.xml"), true, true);
+    dumpReordering(getPath(resultsPath, "reordering.txt"));
+    dumpGoodput(getPath(resultsPath, "goodput.txt"));
 
     if (mode == "qlr")
     {

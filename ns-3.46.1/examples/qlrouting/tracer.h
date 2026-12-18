@@ -43,7 +43,12 @@ void startThroughputPortTrace(std::string fileName, uint32_t nodeId, uint32_t if
 void startThroughputTrace(Ptr<Node> node, float startTime, std::string resultsPath);
 void tcpRx(std::string context, const Ptr<const Packet> p, const TcpHeader& hdr, const Ptr<const TcpSocketBase> skt);
 void startTcpRtx(Ptr<Node> node, std::string fileName, uint32_t socketId);
+void recordGoodput(const std::string& context, const std::string& src, uint32_t bytes);
 void ipgRxTrace(std::string context, Ptr<const Packet> p, const Address& from);
 void startIpgTrace(Ptr<Application> sinkApp, std::string fileName, std::string context);
+void reorderIpRx(std::string context, Ptr<const Packet> p, Ptr<Ipv4> ipv4, uint32_t interface);
+void startReorderTrace(Ptr<Node> host, uint16_t dstPort);
+void dumpReordering(std::string fileName);
+void dumpGoodput(std::string fileName);
 
 #endif
